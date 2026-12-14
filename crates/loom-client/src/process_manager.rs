@@ -833,7 +833,7 @@ fn cmdline_matches(pid: u32, marker: &str) -> bool {
         if let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
             return raw.contains(marker);
         }
-        return false;
+        false
     }
     #[cfg(not(target_os = "linux"))]
     {
