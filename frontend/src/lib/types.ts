@@ -52,6 +52,22 @@ export interface ClientStats {
   at: number | null;
 }
 
+export interface ManagedState {
+  backend_id: string;
+  backend_name: string;
+  mode: "binary" | "docker";
+  phase: string; // stopped|starting|running|stopping|crashed|backoff|quarantined
+  model: string;
+  pid?: number;
+  restarts?: number;
+  last_error?: string;
+  started_at_ms?: number;
+  restart_required?: boolean;
+  engine_port?: number;
+  deployment_ids?: string[];
+  reported_at?: number;
+}
+
 export interface DeploymentRow {
   id: string;
   client_id: string;
@@ -66,6 +82,7 @@ export interface DeploymentRow {
   kv_budget_effective?: number | null;
   admission_mode?: "auto" | "slots" | "tokens";
   runtime?: { state: string; health?: string; tier2_free: number; tier2_total: number; pressure_gated?: boolean; kv_used?: number } | null;
+  managed?: ManagedState | null;
 }
 
 export interface VirtualModel {

@@ -117,6 +117,17 @@ pub fn router(s: AdminState) -> Router {
         .route("/api/routers/{id}/test", post(test_router))
         .route("/api/clients/{id}/status", post(client_status))
         .route("/api/clients/{id}/update", post(push_client_update))
+        // managed vLLM backends — declarative control via desired_config
+        .route("/api/clients/{id}/managed", get(list_managed))
+        .route(
+            "/api/clients/{id}/managed/{bid}",
+            put(put_managed).delete(delete_managed),
+        )
+        .route("/api/clients/{id}/managed/{bid}/power", post(managed_power))
+        .route(
+            "/api/clients/{id}/managed/{bid}/restart",
+            post(managed_restart),
+        )
         .route("/api/server/update", post(server_update))
         .route("/api/server/update-status", get(server_update_status))
         .route("/api/enroll-tokens", post(issue_enroll_token))
@@ -1077,6 +1088,34 @@ async fn list_deployments(State(s): State<AdminState>) -> Json<Value> {
             .fetch_all(&s.db)
             .await
             .unwrap_or_default();
+    // Managed-engine state per client — Redis blobs keyed by deployment id
+    // via the reported deployment_ids. One fetch per distinct client, then
+    // inverted into dep_id → state.
+    let mut managed_by_dep: std::collections::HashMap<String, Value> = Default::default();
+    {
+        let client_ids: std::collections::HashSet<String> =
+            rows.iter().map(|r| r.1.to_string()).collect();
+        let mut c = s.registry.rt.conn.clone();
+        for client_id in client_ids {
+            let key = s.registry.rt.k(&format!("client:{client_id}:managed"));
+            let raw: Option<String> = redis::cmd("GET")
+                .arg(&key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(None);
+            if let Some(arr) = raw.and_then(|r| serde_json::from_str::<Vec<Value>>(&r).ok()) {
+                for m in arr {
+                    if let Some(ids) = m["deployment_ids"].as_array() {
+                        for d in ids {
+                            if let Some(dep) = d.as_str() {
+                                managed_by_dep.insert(dep.to_string(), m.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     for (id, cid, n, bt, mn, en, cn, caps, kvb, rkvb, amode) in rows {
         let dep_id = id.to_string();
@@ -1097,9 +1136,252 @@ async fn list_deployments(State(s): State<AdminState>) -> Json<Value> {
             "capabilities": caps, "referenced_by": referenced_by,
             "kv_budget_tokens": kvb, "reported_kv_budget_tokens": rkvb,
             "kv_budget_effective": kvb.or(rkvb), "admission_mode": amode,
+            "managed": managed_by_dep.get(&dep_id).cloned(),
             "runtime": rt.map(|r| json!({"state":r.state,"health":r.health,"tier2_free":r.tier2_free,"tier2_total":r.tier2_total,"pressure_gated":r.pressure_gated,"kv_used":r.kv_used}))}));
     }
     Json(json!({"deployments": out}))
+}
+
+// ---------------------------------------------------------------------------
+// Managed vLLM backends — full remote control, declarative through
+// desired_config.backends.<id>. The client converges config + supervision;
+// offline clients apply on reconnect (GetConfig). No engine logs or prompt
+// data ever flow — state metadata only.
+// ---------------------------------------------------------------------------
+
+/// Merge `patch` into desired_config.backends.<bid>, bump config_version and
+/// push live when the client is connected. Returns the new version.
+async fn merge_desired_backend(
+    s: &AdminState,
+    cid: &str,
+    bid: &str,
+    patch: Value,
+) -> Result<i64, (StatusCode, String)> {
+    let path = format!("{{backends,{bid}}}");
+    let row: Option<(i64, Value)> = sqlx::query_as(
+        "UPDATE clients SET desired_config = jsonb_set(
+             jsonb_set(COALESCE(desired_config,'{}'::jsonb), '{backends}',
+                       COALESCE(desired_config->'backends','{}'::jsonb), true),
+             $2::text[],
+             COALESCE(desired_config->'backends'->$3,'{}'::jsonb) || $4::jsonb,
+             true),
+             config_version = config_version + 1
+         WHERE id = $1::uuid RETURNING config_version, desired_config",
+    )
+    .bind(cid)
+    .bind(&path)
+    .bind(bid)
+    .bind(&patch)
+    .fetch_optional(&s.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some((version, desired)) = row else {
+        return Err((StatusCode::NOT_FOUND, "client not found".into()));
+    };
+    let payload = serde_json::to_vec(&desired).unwrap_or_else(|_| b"{}".to_vec());
+    let _ = s
+        .sessions
+        .send(
+            cid,
+            loom_protocol::server_msgs::config_push(version.max(0) as u64, payload, false),
+        )
+        .await;
+    Ok(version)
+}
+
+/// GET /api/clients/{id}/managed — merged view: desired backends (the
+/// control plane) joined with last-reported runtime state (Redis, written
+/// by inventory reports).
+async fn list_managed(State(s): State<AdminState>, Path(cid): Path<String>) -> Json<Value> {
+    let desired: Value = sqlx::query_scalar(
+        "SELECT COALESCE(desired_config->'backends','{}'::jsonb) FROM clients WHERE id=$1::uuid",
+    )
+    .bind(&cid)
+    .fetch_optional(&s.db)
+    .await
+    .unwrap_or_default()
+    .unwrap_or_else(|| json!({}));
+    let mut c = s.registry.rt.conn.clone();
+    let raw: Option<String> = redis::cmd("GET")
+        .arg(s.registry.rt.k(&format!("client:{cid}:managed")))
+        .query_async(&mut c)
+        .await
+        .unwrap_or(None);
+    let runtime: Vec<Value> = raw
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default();
+    let mut rt_by_id: std::collections::HashMap<String, Value> = Default::default();
+    for m in runtime {
+        if let Some(id) = m["backend_id"].as_str() {
+            rt_by_id.insert(id.to_string(), m);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(obj) = desired.as_object() {
+        for (bid, db) in obj {
+            if db["removed"].as_bool() == Some(true) {
+                continue;
+            }
+            let mut entry = db.clone();
+            // Secret hygiene: env values (HF_TOKEN etc.) never leave the
+            // server — keys stay visible so the admin sees what is set.
+            if let Some(env) = entry
+                .pointer_mut("/managed/env")
+                .and_then(|v| v.as_object_mut())
+            {
+                for val in env.values_mut() {
+                    *val = json!("•••");
+                }
+            }
+            entry["backend_id"] = json!(bid);
+            entry["runtime"] = rt_by_id.get(bid).cloned().unwrap_or(Value::Null);
+            out.push(entry);
+        }
+    }
+    // Runtimes without a desired entry — locally-created managed backends
+    // the server has never controlled. Still shown (read-only) so the admin
+    // sees the full picture and can adopt them.
+    for (bid, rt) in &rt_by_id {
+        if !out
+            .iter()
+            .any(|e| e["backend_id"].as_str() == Some(bid.as_str()))
+        {
+            out.push(json!({
+                "backend_id": bid,
+                "runtime": rt,
+                "adoptable": true,
+            }));
+        }
+    }
+    Json(json!({"managed": out}))
+}
+
+/// PUT /api/clients/{id}/managed/{bid} — create or update a managed backend.
+/// Body: {name?, managed?, deployments?}. Managed config is validated
+/// server-side (loom-core rules) before entering desired state.
+async fn put_managed(
+    State(s): State<AdminState>,
+    Path((cid, bid)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut patch = json!({});
+    if let Some(m) = body.get("managed") {
+        // Field-wise merge over the existing desired managed config: the
+        // write replaces the managed object wholesale in the jsonb doc, and
+        // the form round-trip neither knows nor echoes secrets (env values
+        // are masked in GET) — without the merge every edit would silently
+        // drop HF_TOKEN & co.
+        let existing: Option<Value> = sqlx::query_scalar(
+            "SELECT desired_config->'backends'->$2->'managed' FROM clients WHERE id=$1::uuid",
+        )
+        .bind(&cid)
+        .bind(&bid)
+        .fetch_optional(&s.db)
+        .await
+        .unwrap_or(None);
+        let mut merged = m.clone();
+        if let (Some(prev), Some(obj)) = (existing, merged.as_object_mut()) {
+            if let Some(po) = prev.as_object() {
+                for (k, v) in po {
+                    // Keys absent from the form payload are authoritative
+                    // server-side state (env secrets) — keep them. Keys the
+                    // form sends win, except masked sentinel values which
+                    // mean "unchanged".
+                    if !obj.contains_key(k) {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            // Masked secrets sent back verbatim = "unchanged", restore.
+            if let (Some(po), Some(env)) = (prev.as_object(), obj.get_mut("env")) {
+                if let (Some(pe), Some(eo)) = (
+                    po.get("env").and_then(|v| v.as_object()),
+                    env.as_object_mut(),
+                ) {
+                    for (k, v) in eo.iter_mut() {
+                        if v.as_str() == Some("•••") {
+                            if let Some(orig) = pe.get(k) {
+                                *v = orig.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mc: loom_core::config::ManagedConfig = serde_json::from_value(merged).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid managed config: {e}"),
+            )
+        })?;
+        mc.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        patch["managed"] = serde_json::to_value(&mc).unwrap_or(Value::Null);
+    }
+    if let Some(n) = body.get("name").and_then(|v| v.as_str()) {
+        if n.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "name must not be empty".into()));
+        }
+        patch["name"] = json!(n.trim());
+    }
+    if let Some(deps) = body.get("deployments") {
+        let arr = deps.as_array().ok_or((
+            StatusCode::BAD_REQUEST,
+            "deployments must be an array".into(),
+        ))?;
+        for d in arr {
+            let ok = d["id"].as_str().is_some_and(|x| !x.is_empty())
+                && d["name"].as_str().is_some_and(|x| !x.is_empty())
+                && d["model_name"].as_str().is_some_and(|x| !x.is_empty());
+            if !ok {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "each deployment needs id, name and model_name".into(),
+                ));
+            }
+        }
+        patch["deployments"] = deps.clone();
+    }
+    if patch.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        return Err((StatusCode::BAD_REQUEST, "nothing to update".into()));
+    }
+    patch["removed"] = json!(false); // un-delete on explicit write
+    let version = merge_desired_backend(&s, &cid, &bid, patch).await?;
+    Ok(Json(json!({"ok": true, "config_version": version})))
+}
+
+/// POST …/power — {running: bool}
+async fn managed_power(
+    State(s): State<AdminState>,
+    Path((cid, bid)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let Some(running) = body.get("running").and_then(|v| v.as_bool()) else {
+        return Err((StatusCode::BAD_REQUEST, "running (bool) required".into()));
+    };
+    let version = merge_desired_backend(&s, &cid, &bid, json!({"running": running})).await?;
+    Ok(Json(json!({"ok": true, "config_version": version})))
+}
+
+/// POST …/restart — edge-triggered: fresh timestamp, client restarts once
+/// even if the flag persists in the desired document.
+async fn managed_restart(
+    State(s): State<AdminState>,
+    Path((cid, bid)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let now = crate::client_registry::now_ms();
+    let version = merge_desired_backend(&s, &cid, &bid, json!({"restart_at": now})).await?;
+    Ok(Json(json!({"ok": true, "config_version": version})))
+}
+
+/// DELETE …/managed/{bid} — removed=true; the client stops the engine and
+/// drops the backend (deployments leave inventory, server rows go stale
+/// through the usual path).
+async fn delete_managed(
+    State(s): State<AdminState>,
+    Path((cid, bid)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let version = merge_desired_backend(&s, &cid, &bid, json!({"removed": true})).await?;
+    Ok(Json(json!({"ok": true, "config_version": version})))
 }
 
 /// Router api_names whose config references `dep_id` (`dep:` member ref or a

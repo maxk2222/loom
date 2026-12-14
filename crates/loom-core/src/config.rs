@@ -392,6 +392,190 @@ pub struct BackendConfig {
     /// Health probe interval seconds.
     #[serde(default = "default_health")]
     pub health_interval_secs: u64,
+    /// Process lifecycle management: when present, the client owns the
+    /// engine process behind `endpoint` (start/stop/restart/crash recovery).
+    /// Absent = external/unmanaged backend (the historical default).
+    #[serde(default)]
+    pub managed: Option<ManagedConfig>,
+}
+
+/// How a managed engine process is launched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManagedMode {
+    /// Host python/venv: `python -m vllm.entrypoints.openai.api_server` or
+    /// a `vllm` binary found in PATH — supervised via pid file + re-attach.
+    Binary,
+    /// Generated docker-compose project under the client config dir —
+    /// lifecycle via `docker compose`, state re-attached from compose.
+    Docker,
+}
+
+impl std::fmt::Display for ManagedMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManagedMode::Binary => write!(f, "binary"),
+            ManagedMode::Docker => write!(f, "docker"),
+        }
+    }
+}
+
+/// Process-lifecycle configuration for a client-managed inference engine
+/// (initially vLLM). The backend's `endpoint` must match the engine's
+/// loopback address — the UI derives it from `port` automatically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagedConfig {
+    pub mode: ManagedMode,
+    /// Start the engine together with the client.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Model to serve (HF id or local path), e.g. "Qwen/Qwen3-32B".
+    #[serde(default)]
+    pub model: String,
+    /// Port the engine listens on. 0 = auto-scan starting at 8000.
+    #[serde(default)]
+    pub port: u16,
+    /// Bind host for the engine listener — loopback by default so the
+    /// engine is never exposed outside the machine (LOOM is the only door).
+    #[serde(default = "default_loopback")]
+    pub host: String,
+    /// binary mode: python interpreter inside a venv with vllm installed
+    /// (absolute path). Empty = auto-detect (`vllm` binary in PATH).
+    #[serde(default)]
+    pub python: String,
+    /// docker mode: image reference. Must be pinned (tag or digest) —
+    /// `latest`/untagged is rejected at validation time.
+    #[serde(default = "default_vllm_image")]
+    pub image: String,
+    /// GPU device indices the engine may use — CUDA_VISIBLE_DEVICES in
+    /// binary mode, compose device reservation in docker mode.
+    /// Empty = all visible GPUs.
+    #[serde(default)]
+    pub gpu_ids: Vec<u32>,
+    /// vLLM --gpu-memory-utilization (0.0 = engine default).
+    #[serde(default)]
+    pub gpu_memory_utilization: f32,
+    /// vLLM --max-model-len (0 = engine default).
+    #[serde(default)]
+    pub max_model_len: u32,
+    /// Extra engine args — argv entries, never shell-parsed.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Additional environment (e.g. HF_TOKEN). Secrets are masked in API
+    /// round-trips the same way `api_key` is.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Crash restart policy: "on-crash" (default, backoff + quarantine),
+    /// "always" (restart even after clean exits), "never".
+    #[serde(default = "default_restart_policy")]
+    pub restart_policy: String,
+    /// docker mode: host directory mounted as the HF cache inside the
+    /// container. Empty = `$HOME/.cache/huggingface` when it exists, else
+    /// `<config-dir>/hf-cache`.
+    #[serde(default)]
+    pub hf_cache: String,
+    /// vLLM --served-model-name — the model id the OpenAI API exposes.
+    /// Empty = vLLM default (the model path itself). Clients routing by
+    /// deployment model_name rely on this matching.
+    #[serde(default)]
+    pub served_model_name: String,
+}
+
+fn default_loopback() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_vllm_image() -> String {
+    "vllm/vllm-openai:v0.11.0".into()
+}
+
+fn default_restart_policy() -> String {
+    "on-crash".into()
+}
+
+impl ManagedConfig {
+    /// Engine argv *after* the program itself, shared by both launch modes.
+    /// `bind_host`/`bind_port` are what the engine process itself must bind
+    /// (docker mode: always 0.0.0.0:8000 inside the container; binary mode:
+    /// the configured host/port directly).
+    pub fn engine_args(&self, bind_host: &str, bind_port: u16) -> Vec<String> {
+        let mut args = vec![
+            "--model".into(),
+            self.model.clone(),
+            "--host".into(),
+            bind_host.to_string(),
+            "--port".into(),
+            bind_port.to_string(),
+        ];
+        if self.gpu_memory_utilization > 0.0 {
+            args.push("--gpu-memory-utilization".into());
+            args.push(format!("{}", self.gpu_memory_utilization));
+        }
+        if self.max_model_len > 0 {
+            args.push("--max-model-len".into());
+            args.push(self.max_model_len.to_string());
+        }
+        if !self.served_model_name.trim().is_empty() {
+            args.push("--served-model-name".into());
+            args.push(self.served_model_name.trim().to_string());
+        }
+        args.extend(self.extra_args.iter().cloned());
+        args
+    }
+
+    /// Config-time validation — the local API rejects invalid managed
+    /// blocks before they ever reach the supervisor.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("managed.model is required".into());
+        }
+        if self.host.trim().is_empty() {
+            return Err("managed.host must not be empty".into());
+        }
+        if !matches!(
+            self.restart_policy.as_str(),
+            "on-crash" | "always" | "never"
+        ) {
+            return Err(format!(
+                "managed.restart_policy must be on-crash|always|never, got '{}'",
+                self.restart_policy
+            ));
+        }
+        match self.mode {
+            ManagedMode::Binary => {
+                if !self.python.is_empty() && !std::path::Path::new(&self.python).is_absolute() {
+                    return Err("managed.python must be an absolute path".into());
+                }
+            }
+            ManagedMode::Docker => {
+                let img = self.image.trim();
+                if img.is_empty() {
+                    return Err("managed.image is required in docker mode".into());
+                }
+                // Pinned images only: digest is always pinned; a tag must
+                // exist and not be `latest`. Note `host:5000/img` — a colon
+                // in the registry part is not a tag; only the segment after
+                // the last `/` counts.
+                let last = img.rsplit('/').next().unwrap_or(img);
+                let pinned =
+                    img.contains('@') || (last.contains(':') && !last.ends_with(":latest"));
+                if !pinned {
+                    return Err(
+                        "managed.image must be pinned (tag or digest — no latest/untagged)".into(),
+                    );
+                }
+            }
+        }
+        if self.gpu_memory_utilization < 0.0 || self.gpu_memory_utilization > 1.0 {
+            return Err("managed.gpu_memory_utilization must be in 0.0..=1.0".into());
+        }
+        for a in &self.extra_args {
+            if a.trim().is_empty() {
+                return Err("managed.extra_args must not contain empty entries".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_api_version() -> String {
@@ -456,6 +640,42 @@ fn default_tier2() -> u32 {
     2
 }
 
+impl Default for DeploymentConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            model_name: String::new(),
+            capabilities: Capabilities::default(),
+            capability_overrides: false,
+            max_concurrent: default_max_concurrent(),
+            local_reserve: default_reserve(),
+            tier2_max: default_tier2(),
+            sharing_mode: SharingMode::default(),
+            auto_load: false,
+            enabled: true,
+        }
+    }
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            backend_type: BackendType::Vllm,
+            endpoint: String::new(),
+            api_key: String::new(),
+            deployments: Vec::new(),
+            enabled: true,
+            remote: false,
+            api_version: default_api_version(),
+            health_interval_secs: default_health(),
+            managed: None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Desired state pushed from server (client-relevant config only)
 // ---------------------------------------------------------------------------
@@ -468,6 +688,53 @@ pub struct DesiredClientConfig {
     /// Client-level desired values.
     #[serde(default)]
     pub client: DesiredClientFields,
+    /// Backend-level desired values (keyed by backend id) — managed-engine
+    /// control: create/update/remove managed vLLM backends, power state,
+    /// restart requests. Declarative: the client converges its local config
+    /// and process supervision toward this state.
+    #[serde(default)]
+    pub backends: BTreeMap<String, DesiredBackend>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DesiredBackend {
+    /// Desired power state of the managed engine. None = leave untouched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+    /// Edge-triggered restart request, kubectl-rollout style: a timestamp
+    /// (unix ms). The client restarts the engine when this is newer than the
+    /// last applied value (persisted across client restarts), so the flag
+    /// can stay in the desired document without causing restart loops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_at: Option<i64>,
+    /// Managed engine config — full replacement when present. Required
+    /// (with `name`) when creating a backend that does not exist yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedConfig>,
+    /// Backend display name — set on create, renames on update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Full-replacement deployment list for this backend. The server
+    /// generates stable deployment ids; the client materializes them with
+    /// default admission settings (deployment-level desired entries refine
+    /// them independently).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployments: Option<Vec<DesiredManagedDeployment>>,
+    /// Remove the backend entirely: the engine is stopped, deployments
+    /// dropped, and the backend leaves the client config on the next apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesiredManagedDeployment {
+    pub id: String,
+    pub name: String,
+    /// Physical model the backend serves — for managed vLLM this is the
+    /// served model name (managed.served_model_name or the model itself).
+    pub model_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -717,4 +984,76 @@ pub struct TrayConfig {
     /// Show a system-tray icon (requires a desktop session).
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod desired_backends_tests {
+    use super::*;
+
+    /// The server authors desired state as JSON (postgres jsonb → config_push
+    /// bytes); the client parses the same type. This roundtrip is the schema
+    /// contract — a serde drift here breaks remote management silently.
+    #[test]
+    fn desired_backend_json_roundtrip() {
+        let payload = serde_json::json!({
+            "deployments": {},
+            "client": {},
+            "backends": {
+                "b-1": {
+                    "running": true,
+                    "restart_at": 1730000000000i64,
+                    "name": "gpu-0 vllm",
+                    "managed": {
+                        "mode": "docker",
+                        "model": "Qwen/Qwen3-32B",
+                        "port": 8000,
+                        "image": "vllm/vllm-openai:v0.11.0",
+                        "gpu_memory_utilization": 0.9,
+                        "restart_policy": "on-crash",
+                        "autostart": true,
+                        "extra_args": ["--max-model-len", "32768"]
+                    },
+                    "deployments": [
+                        {"id": "d-1", "name": "qwen3", "model_name": "Qwen/Qwen3-32B", "enabled": true}
+                    ]
+                }
+            }
+        });
+        let d: DesiredClientConfig =
+            serde_json::from_value(payload).expect("desired payload must parse");
+        let b = d.backends.get("b-1").expect("backend entry");
+        assert_eq!(b.running, Some(true));
+        assert_eq!(b.restart_at, Some(1730000000000));
+        let m = b.managed.as_ref().expect("managed config");
+        assert_eq!(m.model, "Qwen/Qwen3-32B");
+        assert_eq!(m.port, 8000);
+        assert!(m.validate().is_ok(), "authored config must validate");
+        // serde defaults fill what the server form never sends
+        assert_eq!(m.host, "127.0.0.1");
+        assert!(m.env.is_empty());
+        // served-model-name lands in argv when set
+        let mut m2 = m.clone();
+        m2.served_model_name = "qwen3".into();
+        let args = m2.engine_args("0.0.0.0", 8000);
+        let pos = args.iter().position(|a| a == "--served-model-name");
+        assert!(pos.is_some(), "served-model-name flag present");
+        assert_eq!(args[pos.unwrap() + 1], "qwen3");
+        // and absent when empty
+        assert!(!m
+            .engine_args("0.0.0.0", 8000)
+            .iter()
+            .any(|a| a == "--served-model-name"));
+        let deps = b.deployments.as_ref().expect("deployments");
+        assert_eq!(deps[0].id, "d-1");
+        assert!(deps[0].enabled);
+    }
+
+    /// Older servers/clients: payloads without the backends key must still
+    /// parse (additive evolution both directions).
+    #[test]
+    fn desired_without_backends_parses() {
+        let d: DesiredClientConfig =
+            serde_json::from_str(r#"{"deployments":{},"client":{}}"#).unwrap();
+        assert!(d.backends.is_empty());
+    }
 }

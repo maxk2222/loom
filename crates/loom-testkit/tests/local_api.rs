@@ -39,6 +39,7 @@ fn backend(id: &str, url: &str, deps: Vec<DeploymentConfig>) -> BackendConfig {
         remote: false,
         api_version: String::new(),
         health_interval_secs: 60,
+        managed: None,
     }
 }
 
@@ -71,6 +72,7 @@ async fn spawn_client_api(cfg: ClientConfig) -> String {
         notes: Default::default(),
         notes_path: std::env::temp_dir().join("loom-testkit-notes.json"),
         sys_stats: Default::default(),
+        procs: loom_client::process_manager::ProcessManager::new(dir.path()),
     };
     let app = local_api::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

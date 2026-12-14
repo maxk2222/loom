@@ -50,6 +50,8 @@ pub struct AppState {
     pub notes_path: std::path::PathBuf,
     /// Live host metrics from the pressure monitor.
     pub sys_stats: crate::sysmon::SharedStats,
+    /// Managed engine process supervision.
+    pub procs: crate::process_manager::ProcessManager,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -255,6 +257,24 @@ pub fn router(state: AppState) -> Router {
             put(admin_update_backend).delete(admin_delete_backend),
         )
         .route("/local/api/backends/test", post(admin_test_backend))
+        .route("/local/api/backends/{id}/process", get(admin_process_state))
+        .route(
+            "/local/api/backends/{id}/process/start",
+            post(admin_process_start),
+        )
+        .route(
+            "/local/api/backends/{id}/process/stop",
+            post(admin_process_stop),
+        )
+        .route(
+            "/local/api/backends/{id}/process/restart",
+            post(admin_process_restart),
+        )
+        .route(
+            "/local/api/backends/{id}/process/logs",
+            get(admin_process_logs),
+        )
+        .route("/local/api/managed/detect", get(admin_managed_detect))
         .route("/local/api/deployments", get(admin_list_deployments))
         .route("/local/api/requests", get(admin_list_requests))
         .route("/local/api/history", get(admin_history))
@@ -885,6 +905,7 @@ async fn admin_put_config(State(s): State<AppState>, Json(body): Json<PutConfigB
     match res {
         Ok(_) => {
             s.backends.sync_from_config(&new_cfg).await;
+            s.procs.sync_from_config(&new_cfg.backends).await;
             let dep_cfgs: Vec<_> = new_cfg
                 .backends
                 .iter()
@@ -920,6 +941,23 @@ async fn admin_list_backends(State(s): State<AppState>) -> Json<Value> {
             let mut v = serde_json::to_value(b).unwrap_or_default();
             v["api_key"] = json!("");
             v["has_api_key"] = json!(!b.api_key.is_empty());
+            // Never echo managed env secrets (HF_TOKEN …) — mask values,
+            // keep keys so the form round-trips.
+            if let Some(m) = v.get_mut("managed").and_then(|m| m.as_object_mut()) {
+                if let Some(env) = m.get_mut("env").and_then(|e| e.as_object_mut()) {
+                    for val in env.values_mut() {
+                        if !val.as_str().unwrap_or_default().is_empty() {
+                            *val = json!("***");
+                        }
+                    }
+                }
+            }
+            // Live process state for managed backends.
+            if b.managed.is_some() {
+                if let Some(st) = s.procs.state(&b.id) {
+                    v["process"] = serde_json::to_value(&st).unwrap_or_default();
+                }
+            }
             v
         })
         .collect();
@@ -1005,6 +1043,67 @@ async fn admin_add_backend(State(s): State<AppState>, Json(body): Json<BackendBo
             b.api_key = old.api_key.clone();
         }
     }
+    // Managed engine validation + secret round-trip + endpoint derivation.
+    if let Some(m) = &mut b.managed {
+        if b.remote {
+            return err(
+                ErrorCode::InvalidRequest,
+                "a managed backend cannot be remote/hosted",
+                "admin",
+            );
+        }
+        if let Err(e) = m.validate() {
+            return err(ErrorCode::InvalidRequest, e, "admin");
+        }
+        if b.backend_type != BackendType::Vllm {
+            return err(
+                ErrorCode::InvalidRequest,
+                "managed process control is currently only supported for vllm backends",
+                "admin",
+            );
+        }
+        // Port collision across managed backends on this client.
+        {
+            let cfg = s.cfg.get().await;
+            for other in cfg.backends.iter().filter(|x| x.id != b.id) {
+                if let Some(om) = &other.managed {
+                    if om.port == m.port && om.host == m.host {
+                        return err(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "managed port {}:{} already used by backend '{}'",
+                                m.host, m.port, other.name
+                            ),
+                            "admin",
+                        );
+                    }
+                }
+            }
+        }
+        // "***" env values round-trip the stored secret (same rule as api_key).
+        {
+            let cfg = s.cfg.get().await;
+            if let Some(old) = cfg.backends.iter().find(|x| x.id == b.id) {
+                if let Some(om) = &old.managed {
+                    for (k, v) in m.env.iter_mut() {
+                        if v == "***" {
+                            if let Some(oldv) = om.env.get(k) {
+                                *v = oldv.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The endpoint of a managed engine is not user input — derive it so
+        // adapter and process can never disagree.
+        let host = if m.host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            m.host.as_str()
+        };
+        b.endpoint = format!("http://{host}:{}", m.port);
+    }
     let res = s
         .cfg
         .update(|c| {
@@ -1017,6 +1116,7 @@ async fn admin_add_backend(State(s): State<AppState>, Json(body): Json<BackendBo
             let _ = s.cfg.persist().await;
             let cfg = s.cfg.get().await;
             s.backends.sync_from_config(&cfg).await;
+            s.procs.sync_from_config(&cfg.backends).await;
             let deps: Vec<_> = cfg
                 .backends
                 .iter()
@@ -1029,6 +1129,69 @@ async fn admin_add_backend(State(s): State<AppState>, Json(body): Json<BackendBo
         }
         Err(e) => err(ErrorCode::Internal, e.to_string(), "admin"),
     }
+}
+
+// ---------------- managed engine process control ----------------
+
+async fn admin_process_state(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.procs.state(&id) {
+        Some(st) => Json(serde_json::to_value(&st).unwrap_or_default()).into_response(),
+        None => err(
+            ErrorCode::InvalidRequest,
+            format!("backend '{id}' is not managed"),
+            "admin",
+        ),
+    }
+}
+
+async fn admin_process_start(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.procs.start(&id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(ErrorCode::InvalidRequest, e, "admin"),
+    }
+}
+
+async fn admin_process_stop(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.procs.stop(&id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(ErrorCode::InvalidRequest, e, "admin"),
+    }
+}
+
+async fn admin_process_restart(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    match s.procs.restart(&id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => err(ErrorCode::InvalidRequest, e, "admin"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    tail: Option<usize>,
+}
+
+async fn admin_process_logs(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<LogsQuery>,
+) -> Response {
+    match s.procs.logs(&id, q.tail.unwrap_or(200)).await {
+        Ok(lines) => Json(json!({"lines": lines})).into_response(),
+        Err(e) => err(ErrorCode::InvalidRequest, e, "admin"),
+    }
+}
+
+/// Environment probe for the managed-vLLM UI: which launch modes can work
+/// on this machine, plus GPU visibility from sysmon.
+async fn admin_managed_detect(State(s): State<AppState>) -> Response {
+    let mut d = serde_json::to_value(crate::process_manager::detect().await).unwrap_or_default();
+    let stats = s.sys_stats.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = &stats.gpu {
+        d["gpu"] = json!({"name": g.name, "mem_total_bytes": g.mem_total_bytes});
+    } else {
+        d["gpu"] = Value::Null;
+    }
+    Json(d).into_response()
 }
 
 async fn admin_update_backend(
@@ -1048,6 +1211,7 @@ async fn admin_delete_backend(State(s): State<AppState>, Path(id): Path<String>)
             let _ = s.cfg.persist().await;
             let cfg = s.cfg.get().await;
             s.backends.sync_from_config(&cfg).await;
+            s.procs.sync_from_config(&cfg.backends).await;
             let deps: Vec<_> = cfg
                 .backends
                 .iter()
@@ -1098,6 +1262,7 @@ async fn admin_test_backend(State(_s): State<AppState>, Json(b): Json<TestBody>)
             b.api_version.clone()
         },
         health_interval_secs: 15,
+        managed: None,
     };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))

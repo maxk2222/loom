@@ -178,6 +178,7 @@ mod tests {
             remote: true,
             api_version: "2024-10-21".into(),
             health_interval_secs: 15,
+            managed: None,
         }
     }
 

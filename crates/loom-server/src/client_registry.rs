@@ -3,7 +3,9 @@
 use crate::redisx::Rt;
 use anyhow::Result;
 use loom_core::ids::{sha256_hex, ClientId};
-use loom_protocol::pb::{DeploymentCapacity, DeploymentReport, InventoryReport};
+use loom_protocol::pb::{
+    DeploymentCapacity, DeploymentReport, InventoryReport, ManagedBackendState,
+};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -293,6 +295,7 @@ impl ClientRegistry {
             .cloned()
             .collect();
         self.apply_capacity(client_id, &caps, None).await?;
+        write_managed_runtime(&mut c, &self.rt, client_id, &inv.managed_backends).await;
         Ok(())
     }
 
@@ -699,6 +702,55 @@ async fn write_dep_runtime(
     }
     let _: () = pipe.ignore().query_async(c).await?;
     Ok(())
+}
+
+/// Full-replace per-client managed-engine runtime state (vLLM process
+/// supervision). Metadata only — no logs, no engine internals. Lives in
+/// Redis alongside other ephemeral runtime state; the admin UI joins it
+/// onto deployments via the reported `deployment_ids`. Last-known state
+/// persists while a client is offline — the dashboard greys it by client
+/// status rather than trusting it as live.
+async fn write_managed_runtime(
+    c: &mut redis::aio::ConnectionManager,
+    rt: &Rt,
+    client_id: &str,
+    states: &[ManagedBackendState],
+) {
+    let key = rt.k(&format!("client:{client_id}:managed"));
+    if states.is_empty() {
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(c)
+            .await
+            .unwrap_or(());
+        return;
+    }
+    let arr: Vec<Value> = states
+        .iter()
+        .map(|m| {
+            json!({
+                "backend_id": m.backend_id,
+                "backend_name": m.backend_name,
+                "mode": m.mode,
+                "phase": m.phase,
+                "model": m.model,
+                "pid": m.pid,
+                "restarts": m.restarts,
+                "last_error": m.last_error,
+                "started_at_ms": m.started_at_ms,
+                "restart_required": m.restart_required,
+                "engine_port": m.engine_port,
+                "deployment_ids": m.deployment_ids,
+                "reported_at": now_ms(),
+            })
+        })
+        .collect();
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(serde_json::to_string(&arr).unwrap_or_default())
+        .query_async(c)
+        .await
+        .unwrap_or(());
 }
 
 pub fn now_ms() -> i64 {

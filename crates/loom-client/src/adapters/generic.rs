@@ -438,6 +438,7 @@ mod tests {
             remote: false,
             api_version: String::new(),
             health_interval_secs: 15,
+            managed: None,
         }
     }
 

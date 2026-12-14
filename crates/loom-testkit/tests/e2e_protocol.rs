@@ -52,6 +52,7 @@ fn make_cfg(server_url: &str, backend_url: &str, tiers: u32) -> ClientConfig {
         remote: false,
         api_version: String::new(),
         health_interval_secs: 60,
+        managed: None,
     }];
     c
 }

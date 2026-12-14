@@ -162,10 +162,28 @@ message DeploymentCapacity {
   uint32 local_reserve = 13;
 }
 
+// Process state of a client-managed engine (vLLM). Pure metadata — the
+// server never receives engine logs or sees engine internals.
+message ManagedBackendState {
+  string backend_id = 1;
+  string backend_name = 2;
+  string mode = 3;               // "binary" | "docker"
+  string phase = 4;              // "stopped"|"starting"|"running"|"stopping"|"crashed"|"backoff"|"quarantined"
+  string model = 5;              // HF id / path the engine serves
+  int32 pid = 6;                 // 0 = none/docker-mode
+  uint32 restarts = 7;
+  string last_error = 8;         // truncated crash/quarantine detail
+  uint64 started_at_ms = 9;      // 0 = not running
+  bool restart_required = 10;    // config edited since launch — manual restart needed
+  uint32 engine_port = 11;
+  repeated string deployment_ids = 12;  // deployments this engine serves
+}
+
 message InventoryReport {
   repeated DeploymentReport deployments = 1;
   repeated DeploymentCapacity capacities = 2;
   uint64 reported_at_unix_ms = 3;
+  repeated ManagedBackendState managed_backends = 4;
 }
 
 message HostStats {

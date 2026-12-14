@@ -16,11 +16,14 @@ use crate::ws_agent;
 use anyhow::Context;
 use futures_util::StreamExt;
 use loom_core::capability::ApiType;
-use loom_core::config::{ClientConfig, ConnectorEndpoint, DesiredClientConfig, TlsMode};
+use loom_core::config::{
+    BackendConfig, BackendType, ClientConfig, ConnectorEndpoint, DeploymentConfig,
+    DesiredClientConfig, TlsMode,
+};
 use loom_protocol::limits;
 use loom_protocol::pb::agent_client::AgentClient;
 use loom_protocol::pb::*;
-use loom_protocol::{client_msgs, frames, server_msgs};
+use loom_protocol::{client_msgs, frames};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -111,6 +114,8 @@ pub struct ConnectorState {
     pub history: RwLock<Option<Arc<RwLock<std::collections::VecDeque<crate::local_api::FinReq>>>>>,
     /// Admin notices synced from the server (+ persistence path).
     pub notes: RwLock<Option<(crate::notes::SharedNotes, std::path::PathBuf)>>,
+    /// Managed engine supervision — inventory reports carry process state.
+    pub procs: RwLock<Option<crate::process_manager::ProcessManager>>,
     /// CSR PEM to include in the next Hello (set when a cert is needed:
     /// first enroll or renewal). Consumed by build_hello.
     pub pending_csr: Mutex<Option<String>>,
@@ -148,6 +153,7 @@ impl Connector {
                 ctrl_tx: RwLock::new(None),
                 agent: Mutex::new(None),
                 active_requests: RwLock::new(HashMap::new()),
+                procs: RwLock::new(None),
                 sys_stats: RwLock::new(std::sync::Arc::new(RwLock::new(
                     crate::sysmon::SystemStats::default(),
                 ))),
@@ -163,6 +169,10 @@ impl Connector {
     /// Wire the sysmon stats handle so capacity reports carry host load.
     pub fn set_sys_stats(&self, s: crate::sysmon::SharedStats) {
         *self.state.sys_stats.write().unwrap() = s;
+    }
+
+    pub fn set_procs(&self, p: crate::process_manager::ProcessManager) {
+        *self.state.procs.write().unwrap() = Some(p);
     }
 
     /// Wire the finished-request history ring shared with the local API.
@@ -928,17 +938,7 @@ impl Connector {
     }
 
     async fn build_inventory(&self) -> InventoryReport {
-        InventoryReport {
-            deployments: self.state.backends.inventory().await,
-            capacities: self
-                .state
-                .scheduler
-                .capacity_snapshot()
-                .iter()
-                .map(capacity_to_pb)
-                .collect(),
-            reported_at_unix_ms: server_msgs::now_ms().max(0) as u64,
-        }
+        self.state.build_inventory().await
     }
 
     /// Open the control channel on the endpoint's transport: `ws(s)://`
@@ -1070,6 +1070,7 @@ impl Connector {
                         }
                     }
                 }
+                apply_desired_backends(c, &desired.backends);
                 c.config_version = version;
             })
             .await?;
@@ -1097,6 +1098,61 @@ impl Connector {
                 .collect();
             self.state.scheduler.sync_deployments(&deps);
             self.state.backends.sync_from_config(&cfg).await;
+            self.state.push_inventory().await;
+        }
+        // Backend-level live application: sync process supervision first so
+        // runtimes exist, then flip power state / fire edge-triggered
+        // restarts. BackendManager sync attaches adapters+probing for fresh
+        // backends before the inventory push below.
+        if !desired.backends.is_empty() {
+            self.state.backends.sync_from_config(&cfg).await;
+            let deps: Vec<_> = cfg
+                .backends
+                .iter()
+                .flat_map(|b| b.deployments.clone())
+                .collect();
+            self.state.scheduler.sync_deployments(&deps);
+            let pm_opt = self.state.procs.read().unwrap().clone();
+            if let Some(pm) = pm_opt {
+                pm.sync_from_config(&cfg.backends).await;
+                for (bid, db) in &desired.backends {
+                    if db.removed == Some(true) {
+                        continue;
+                    }
+                    if let Some(running) = db.running {
+                        let res = if running {
+                            pm.start(bid).await
+                        } else {
+                            pm.stop(bid).await
+                        };
+                        if let Err(e) = res {
+                            warn!(backend = %bid, error = %e, "desired power-state apply failed");
+                        }
+                    }
+                    // kubectl-rollout semantics: restart fires only when the
+                    // requested timestamp is newer than the last applied one
+                    // (persisted per backend, survives client restarts).
+                    if let Some(at) = db.restart_at {
+                        let stamp = pm.dir_of(bid).join("restart_applied");
+                        let applied: i64 = std::fs::read_to_string(&stamp)
+                            .ok()
+                            .and_then(|t| t.trim().parse().ok())
+                            .unwrap_or(0);
+                        if at > applied {
+                            match pm.restart(bid).await {
+                                Ok(()) => {
+                                    let _ = std::fs::create_dir_all(pm.dir_of(bid));
+                                    let _ = std::fs::write(&stamp, at.to_string());
+                                    info!(backend = %bid, restart_at = at, "desired restart applied");
+                                }
+                                Err(e) => {
+                                    warn!(backend = %bid, error = %e, "desired restart failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.state.push_inventory().await;
         }
         self.notify_capacity();
@@ -1270,22 +1326,67 @@ impl ConnectorState {
     /// Push a fresh inventory report (deployments + capacities) when config
     /// changed at runtime — without this the server only learns about new
     /// backends on the next reconnect.
+    pub async fn build_inventory(&self) -> InventoryReport {
+        let managed_backends = {
+            let procs = self.procs.read().unwrap().clone();
+            match procs {
+                Some(pm) => {
+                    let states = pm.states();
+                    if states.is_empty() {
+                        Vec::new()
+                    } else {
+                        let cfg = self.cfg_store.get().await;
+                        cfg.backends
+                            .iter()
+                            .filter(|b| b.managed.is_some())
+                            .filter_map(|b| {
+                                let st = states.get(&b.id)?;
+                                let m = b.managed.as_ref()?;
+                                Some(loom_protocol::pb::ManagedBackendState {
+                                    backend_id: b.id.clone(),
+                                    backend_name: b.name.clone(),
+                                    mode: m.mode.to_string(),
+                                    phase: format!("{:?}", st.phase).to_lowercase(),
+                                    model: m.model.clone(),
+                                    pid: st.pid.map(|p| p as i32).unwrap_or(0),
+                                    restarts: st.restarts,
+                                    last_error: st.last_error.chars().take(400).collect(),
+                                    started_at_ms: st.started_at_ms.unwrap_or(0),
+                                    restart_required: st.restart_required,
+                                    engine_port: st.engine_port as u32,
+                                    deployment_ids: b
+                                        .deployments
+                                        .iter()
+                                        .map(|d| d.id.clone())
+                                        .collect(),
+                                })
+                            })
+                            .collect()
+                    }
+                }
+                None => Vec::new(),
+            }
+        };
+        InventoryReport {
+            deployments: self.backends.inventory().await,
+            capacities: self
+                .scheduler
+                .capacity_snapshot()
+                .iter()
+                .map(capacity_to_pb)
+                .collect(),
+            reported_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            managed_backends,
+        }
+    }
+
     pub async fn push_inventory(&self) {
         let tx = self.ctrl_tx.read().unwrap().clone();
         if let Some(tx) = tx {
-            let inv = InventoryReport {
-                deployments: self.backends.inventory().await,
-                capacities: self
-                    .scheduler
-                    .capacity_snapshot()
-                    .iter()
-                    .map(capacity_to_pb)
-                    .collect(),
-                reported_at_unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            };
+            let inv = self.build_inventory().await;
             // Lossy — the next notify resends fresher state anyway.
             let _ = tx.try_send(client_msgs::inventory(inv));
         }
@@ -1337,6 +1438,71 @@ impl ConnectorState {
         if let Some(r) = self.active_requests.read().unwrap().get(request_id) {
             if r.fencing == fencing {
                 r.cancel.cancel();
+            }
+        }
+    }
+}
+
+/// Pure config mutation for backend-level desired state — extracted so the
+/// CRUD semantics are unit-testable without a live ConnectorState. The
+/// server is authoritative: entries create backends that don't exist
+/// locally, update managed config/name/deployments in place, or remove the
+/// backend entirely. Live application (process control, adapter sync)
+/// happens in `apply_desired` after this runs.
+fn apply_desired_backends(
+    c: &mut ClientConfig,
+    backends: &std::collections::BTreeMap<String, loom_core::config::DesiredBackend>,
+) {
+    for (bid, db) in backends {
+        if db.removed == Some(true) {
+            c.backends.retain(|b| &b.id != bid);
+            continue;
+        }
+        if !c.backends.iter().any(|b| &b.id == bid) {
+            // Create — requires managed config + name; anything less is a
+            // server-side authoring error, skip loudly.
+            let (Some(m), Some(name)) = (&db.managed, &db.name) else {
+                warn!(
+                    backend = %bid,
+                    "desired backend create without managed config or name — skipped"
+                );
+                continue;
+            };
+            c.backends.push(BackendConfig {
+                id: bid.clone(),
+                name: name.clone(),
+                backend_type: BackendType::Vllm,
+                endpoint: format!("http://127.0.0.1:{}", m.port),
+                api_key: String::new(),
+                deployments: Vec::new(),
+                enabled: true,
+                managed: Some(m.clone()),
+                ..Default::default()
+            });
+            info!(backend = %bid, name = %name, "managed backend created from desired state");
+        }
+        for b in c.backends.iter_mut().filter(|b| &b.id == bid) {
+            if let Some(m) = &db.managed {
+                b.managed = Some(m.clone());
+                // Endpoint always tracks the managed port — the engine is
+                // localhost-bound by construction.
+                b.endpoint = format!("http://127.0.0.1:{}", m.port);
+                b.backend_type = BackendType::Vllm;
+            }
+            if let Some(n) = &db.name {
+                b.name = n.clone();
+            }
+            if let Some(deps) = &db.deployments {
+                b.deployments = deps
+                    .iter()
+                    .map(|dd| DeploymentConfig {
+                        id: dd.id.clone(),
+                        name: dd.name.clone(),
+                        model_name: dd.model_name.clone(),
+                        enabled: dd.enabled,
+                        ..Default::default()
+                    })
+                    .collect();
             }
         }
     }
@@ -2554,5 +2720,135 @@ mod endpoint_hint_tests {
         ] {
             assert!(cert_suspect(&anyhow::anyhow!("{msg}")), "{msg}");
         }
+    }
+}
+
+#[cfg(test)]
+mod desired_backends_apply_tests {
+    use super::*;
+    use loom_core::config::{DesiredBackend, DesiredManagedDeployment, ManagedConfig, ManagedMode};
+
+    fn mc(port: u16) -> ManagedConfig {
+        ManagedConfig {
+            mode: ManagedMode::Docker,
+            autostart: true,
+            model: "Qwen/Qwen3-32B".into(),
+            port,
+            host: "127.0.0.1".into(),
+            python: String::new(),
+            image: "vllm/vllm-openai:v0.11.0".into(),
+            gpu_ids: vec![],
+            gpu_memory_utilization: 0.9,
+            max_model_len: 0,
+            extra_args: vec![],
+            env: Default::default(),
+            restart_policy: "on-crash".into(),
+            hf_cache: String::new(),
+            served_model_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn creates_backend_with_deployments() {
+        let mut c = ClientConfig::default();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "b-1".to_string(),
+            DesiredBackend {
+                running: Some(true),
+                name: Some("gpu-0".into()),
+                managed: Some(mc(8010)),
+                deployments: Some(vec![DesiredManagedDeployment {
+                    id: "d-1".into(),
+                    name: "qwen".into(),
+                    model_name: "Qwen/Qwen3-32B".into(),
+                    enabled: true,
+                }]),
+                ..Default::default()
+            },
+        );
+        apply_desired_backends(&mut c, &map);
+        assert_eq!(c.backends.len(), 1);
+        let b = &c.backends[0];
+        assert_eq!(b.id, "b-1");
+        assert_eq!(b.name, "gpu-0");
+        assert_eq!(b.backend_type, BackendType::Vllm);
+        assert_eq!(b.endpoint, "http://127.0.0.1:8010");
+        assert!(b.managed.is_some());
+        assert_eq!(b.deployments.len(), 1);
+        assert_eq!(b.deployments[0].id, "d-1");
+        // admission defaults — deployment-level desired entries refine later
+        assert!(b.deployments[0].max_concurrent > 0);
+    }
+
+    #[test]
+    fn create_without_managed_or_name_is_skipped() {
+        let mut c = ClientConfig::default();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "b-1".to_string(),
+            DesiredBackend {
+                running: Some(true),
+                ..Default::default()
+            },
+        );
+        apply_desired_backends(&mut c, &map);
+        assert!(
+            c.backends.is_empty(),
+            "incomplete create must not materialize"
+        );
+    }
+
+    #[test]
+    fn updates_existing_and_converts_external() {
+        let mut c = ClientConfig::default();
+        c.backends.push(BackendConfig {
+            id: "b-1".into(),
+            name: "external vllm".into(),
+            endpoint: "http://10.0.0.5:8000".into(),
+            backend_type: BackendType::Vllm,
+            ..Default::default()
+        });
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "b-1".to_string(),
+            DesiredBackend {
+                managed: Some(mc(9000)),
+                name: Some("now managed".into()),
+                ..Default::default()
+            },
+        );
+        apply_desired_backends(&mut c, &map);
+        let b = &c.backends[0];
+        assert_eq!(b.name, "now managed");
+        assert_eq!(
+            b.endpoint, "http://127.0.0.1:9000",
+            "endpoint tracks managed port"
+        );
+        assert!(b.managed.is_some(), "external backend converted to managed");
+    }
+
+    #[test]
+    fn removed_drops_backend() {
+        let mut c = ClientConfig::default();
+        c.backends.push(BackendConfig {
+            id: "b-1".into(),
+            ..Default::default()
+        });
+        c.backends.push(BackendConfig {
+            id: "b-2".into(),
+            ..Default::default()
+        });
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "b-1".to_string(),
+            DesiredBackend {
+                removed: Some(true),
+                ..Default::default()
+            },
+        );
+        apply_desired_backends(&mut c, &map);
+        assert_eq!(c.backends.len(), 1);
+        assert_eq!(c.backends[0].id, "b-2");
     }
 }

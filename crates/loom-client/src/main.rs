@@ -82,6 +82,12 @@ async fn async_main() -> anyhow::Result<()> {
     let backends = BackendManager::new();
     backends.sync_from_config(&cfg).await;
 
+    // Managed engine supervision: re-attach engines that survived a client
+    // restart/update, then converge toward autostart. Shutdown does NOT kill
+    // engines — they are re-adopted on the next boot by design.
+    let procs = loom_client::process_manager::ProcessManager::new(&cfg_store.dir());
+    procs.sync_from_config(&cfg.backends).await;
+
     let dep_cfgs: Vec<_> = cfg
         .backends
         .iter()
@@ -96,6 +102,21 @@ async fn async_main() -> anyhow::Result<()> {
         connector.state().capacity_notify.clone(),
         connector.state().inventory_notify.clone(),
     );
+
+    // Process-state changes flip deployment readiness — propagate into the
+    // same capacity/inventory push path the health loop uses.
+    {
+        let changed = procs.changed();
+        let cap_n = connector.state().capacity_notify.clone();
+        let inv_n = connector.state().inventory_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                changed.notified().await;
+                cap_n.notify_one();
+                inv_n.notify_one();
+            }
+        });
+    }
 
     // Pressure monitor: samples cpu/ram, closes tier-2 gates under load and
     // optionally unloads idle models. Stats feed the dashboard.
@@ -121,6 +142,7 @@ async fn async_main() -> anyhow::Result<()> {
         )));
     backends.set_sys_stats(sys_stats.clone()).await;
     connector.set_sys_stats(sys_stats.clone());
+    connector.set_procs(procs.clone());
     connector.set_history(history.clone());
     {
         let h = history.clone();
@@ -179,6 +201,7 @@ async fn async_main() -> anyhow::Result<()> {
         notes,
         notes_path,
         sys_stats,
+        procs: procs.clone(),
     };
 
     // Auto-updater: periodic manifest check when enabled. Manual/admin
@@ -270,6 +293,9 @@ async fn async_main() -> anyhow::Result<()> {
 
     conn_task.abort();
     backends.shutdown();
+    // Supervision loops stop, but engines deliberately stay up — the next
+    // client start re-attaches (update restarts must not drop inference).
+    procs.shutdown();
     info!("loom-client stopped");
     Ok(())
 }

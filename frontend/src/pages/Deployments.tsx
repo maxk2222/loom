@@ -11,6 +11,15 @@ function fmtTokens(n?: number | null): string {
   return String(n);
 }
 
+function managedTone(phase: string): "ok" | "warn" | "err" | "muted" {
+  switch (phase) {
+    case "running": return "ok";
+    case "starting": case "stopping": case "backoff": return "warn";
+    case "crashed": case "quarantined": return "err";
+    default: return "muted";
+  }
+}
+
 export default function DeploymentsPage() {
   const qc = useQueryClient();
   const [pending, setPending] = useState<DeploymentRow | null>(null);
@@ -99,6 +108,31 @@ export default function DeploymentsPage() {
                         {d.runtime.pressure_gated && <Badge tone="err">pressure</Badge>}
                       </span>
                     ) : <Badge tone="muted">no report</Badge>}
+                    {d.managed && (
+                      <div className="mt-1 inline-flex items-center gap-1.5"
+                           title={`Managed vLLM (${d.managed.mode}) — backend "${d.managed.backend_name}"${d.managed.last_error ? ` — last error: ${d.managed.last_error}` : ""}${d.managed.restarts ? ` — restarts: ${d.managed.restarts}` : ""}`}>
+                        <Badge tone={managedTone(d.managed.phase)}>engine {d.managed.phase}</Badge>
+                        {d.managed.restart_required && <Badge tone="warn">restart required</Badge>}
+                        {d.managed.phase === "running" ? (
+                          <button className="btn-outline px-1.5 py-0 text-[10px]"
+                            title="Stop the engine (desired state — applies even when the client is offline, on reconnect)"
+                            onClick={() => api.post(`/api/clients/${d.client_id}/managed/${d.managed!.backend_id}/power`, { running: false }).then(() => qc.invalidateQueries({ queryKey: ["deployments"] }))}>
+                            stop
+                          </button>
+                        ) : (
+                          <button className="btn-outline px-1.5 py-0 text-[10px]"
+                            title="Start the engine (desired state)"
+                            onClick={() => api.post(`/api/clients/${d.client_id}/managed/${d.managed!.backend_id}/power`, { running: true }).then(() => qc.invalidateQueries({ queryKey: ["deployments"] }))}>
+                            start
+                          </button>
+                        )}
+                        <button className="btn-outline px-1.5 py-0 text-[10px]"
+                          title="Restart the engine once (edge-triggered)"
+                          onClick={() => api.post(`/api/clients/${d.client_id}/managed/${d.managed!.backend_id}/restart`, {}).then(() => qc.invalidateQueries({ queryKey: ["deployments"] }))}>
+                          restart
+                        </button>
+                      </div>
+                    )}
                   </td>
                   <td className="td text-muted">
                     {d.runtime ? `${d.runtime.tier2_free}/${d.runtime.tier2_total}` : "—"}

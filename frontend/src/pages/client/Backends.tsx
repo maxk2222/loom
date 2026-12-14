@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlugZap, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Play, PlugZap, Plus, RefreshCw, RotateCcw, ScrollText, Square, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api } from "../../lib/api";
 import { fmtMs } from "../../lib/format";
@@ -28,6 +28,35 @@ interface DepForm {
   capabilities?: CapsForm;
 }
 
+interface ManagedForm {
+  mode: string;
+  autostart: boolean;
+  model: string;
+  port: number;
+  host: string;
+  python: string;
+  image: string;
+  gpu_ids: number[];
+  gpu_memory_utilization: number;
+  max_model_len: number;
+  extra_args: string[];
+  env: Record<string, string>;
+  restart_policy: string;
+  hf_cache: string;
+}
+
+interface ProcState {
+  phase: string;
+  desired_running: boolean;
+  pid?: number | null;
+  container?: string | null;
+  started_at_ms?: number | null;
+  restarts: number;
+  last_error: string;
+  restart_required: boolean;
+  engine_port: number;
+}
+
 interface BackendForm {
   id: string;
   name: string;
@@ -41,6 +70,54 @@ interface BackendForm {
   health_interval_secs: number;
   deployments: DepForm[];
   detected_models?: { model: string; loaded: boolean }[];
+  managed?: ManagedForm | null;
+  process?: ProcState;
+}
+
+interface DetectInfo {
+  supported: boolean;
+  reason: string;
+  docker_compose: boolean;
+  docker_version: string;
+  vllm_binary: boolean;
+  python3: boolean;
+  default_image: string;
+  gpu?: { name: string; mem_total_bytes?: number | null } | null;
+}
+
+const EMPTY_MANAGED: ManagedForm = {
+  mode: "binary",
+  autostart: true,
+  model: "",
+  port: 8000,
+  host: "127.0.0.1",
+  python: "",
+  image: "vllm/vllm-openai:v0.11.0",
+  gpu_ids: [],
+  gpu_memory_utilization: 0.9,
+  max_model_len: 0,
+  extra_args: [],
+  env: {},
+  restart_policy: "on-crash",
+  hf_cache: "",
+};
+
+const PHASE_TONE: Record<string, "ok" | "warn" | "err" | "muted" | "accent"> = {
+  running: "ok",
+  starting: "warn",
+  stopping: "warn",
+  backoff: "warn",
+  stopped: "muted",
+  crashed: "err",
+  quarantined: "err",
+};
+
+function fmtUptime(startedAt?: number | null): string {
+  if (!startedAt) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  return `${Math.floor(secs / 3600)}h${Math.floor((secs % 3600) / 60)}m`;
 }
 
 const EMPTY_DEP: DepForm = {
@@ -103,12 +180,48 @@ export default function BackendsPage() {
     queryFn: () => api.get<{ backends: (BackendForm & { url?: string; kind?: string })[] }>("/local/api/backends"),
     refetchInterval: 8000,
   });
+  const detect = useQuery({
+    queryKey: ["managed-detect"],
+    queryFn: () => api.get<DetectInfo>("/local/api/managed/detect"),
+    staleTime: 60000,
+  });
+  const [logsFor, setLogsFor] = useState<{ id: string; name: string } | null>(null);
+  const procAction = useMutation({
+    mutationFn: (p: { id: string; action: "start" | "stop" | "restart" }) =>
+      api.post(`/local/api/backends/${p.id}/process/${p.action}`, {}),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["client-backends"] }),
+  });
   const [editing, setEditing] = useState<BackendForm | null>(null);
   const [testing, setTesting] = useState<null | { ok?: boolean; error?: string; latency_ms?: number; models?: string[] }>(null);
 
+  // Transient textarea state rides inside the managed object as `_…Text`
+  // keys; serializeManaged parses them into canonical shape before save.
+  const serializeManaged = (m?: (ManagedForm & { _envText?: string; _argsText?: string; _gpuText?: string }) | null) => {
+    if (!m) return null;
+    const { _envText, _argsText, _gpuText, ...rest } = m;
+    const out: ManagedForm = { ...rest };
+    if (_envText !== undefined) {
+      const env: Record<string, string> = {};
+      for (const line of _envText.split("\n")) {
+        const eq = line.indexOf("=");
+        if (eq > 0) env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+      }
+      out.env = env;
+    }
+    if (_argsText !== undefined) {
+      out.extra_args = _argsText.split("\n").map((x) => x.trim()).filter(Boolean);
+    }
+    if (_gpuText !== undefined) {
+      out.gpu_ids = _gpuText.split(",").map((x) => parseInt(x.trim(), 10)).filter((n) => !isNaN(n));
+    }
+    return out;
+  };
+
   const save = useMutation({
-    mutationFn: (b: BackendForm) =>
-      b.id ? api.put(`/local/api/backends/${b.id}`, { backend: b }) : api.post("/local/api/backends", { backend: b }),
+    mutationFn: (b: BackendForm) => {
+      const payload = { ...b, managed: serializeManaged(b.managed) };
+      return b.id ? api.put(`/local/api/backends/${b.id}`, { backend: payload }) : api.post("/local/api/backends", { backend: payload });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["client-backends"] });
       setEditing(null);
@@ -174,6 +287,23 @@ export default function BackendsPage() {
     const ds = b.deployments.map((d, j) => (j === i ? { ...d, ...patch } : d));
     upd(b, { deployments: ds });
   };
+  const updManaged = (b: BackendForm, patch: Record<string, unknown>) =>
+    upd(b, { managed: { ...(b.managed ?? { ...EMPTY_MANAGED }), ...patch } as ManagedForm });
+
+  const envToText = (env: Record<string, string>) => Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n");
+
+  const openEdit = (b: BackendForm) => {
+    const seeded = { ...b, api_key: "" };
+    if (seeded.managed) {
+      seeded.managed = {
+        ...seeded.managed,
+        _envText: envToText(seeded.managed.env ?? {}),
+        _argsText: (seeded.managed.extra_args ?? []).join("\n"),
+        _gpuText: (seeded.managed.gpu_ids ?? []).join(","),
+      } as ManagedForm;
+    }
+    setEditing(seeded);
+  };
 
   return (
     <div className="space-y-5">
@@ -205,12 +335,64 @@ export default function BackendsPage() {
                 <div className="flex items-center gap-3">
                   <Badge tone="accent">{b.backend_type}</Badge>
                   {b.remote && <Badge tone="muted">remote</Badge>}
+                  {b.managed && <Badge tone="accent">managed</Badge>}
                   <span className="font-mono text-xs text-muted">{b.endpoint}</span>
                   {b.has_api_key && <Badge tone="muted">api key</Badge>}
                   {!b.enabled && <Badge tone="err">disabled</Badge>}
+                  {b.managed && b.process && (
+                    <>
+                      <Badge tone={PHASE_TONE[b.process.phase] ?? "muted"}>
+                        {b.process.phase}
+                        {b.process.phase === "running" && b.process.started_at_ms ? ` · ${fmtUptime(b.process.started_at_ms)}` : ""}
+                      </Badge>
+                      {b.process.restart_required && <Badge tone="warn">restart required</Badge>}
+                      {b.process.restarts > 0 && <span className="text-[10px] text-muted">↻{b.process.restarts}</span>}
+                    </>
+                  )}
                 </div>
                 <div className="flex gap-1">
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={() => setEditing({ ...b, api_key: "" })}>
+                  {b.managed && (
+                    <>
+                      {(!b.process || ["stopped", "crashed", "quarantined"].includes(b.process.phase)) && (
+                        <button
+                          className="btn-ghost px-2 py-1 text-xs text-ok"
+                          title="Start engine"
+                          disabled={procAction.isPending}
+                          onClick={() => procAction.mutate({ id: b.id, action: "start" })}
+                        >
+                          <Play size={14} />
+                        </button>
+                      )}
+                      {b.process && ["running", "starting", "backoff"].includes(b.process.phase) && (
+                        <button
+                          className="btn-ghost px-2 py-1 text-xs text-err"
+                          title="Stop engine"
+                          disabled={procAction.isPending}
+                          onClick={() => procAction.mutate({ id: b.id, action: "stop" })}
+                        >
+                          <Square size={14} />
+                        </button>
+                      )}
+                      {b.process && ["running", "starting"].includes(b.process.phase) && (
+                        <button
+                          className="btn-ghost px-2 py-1 text-xs"
+                          title="Restart engine"
+                          disabled={procAction.isPending}
+                          onClick={() => procAction.mutate({ id: b.id, action: "restart" })}
+                        >
+                          <RotateCcw size={14} />
+                        </button>
+                      )}
+                      <button
+                        className="btn-ghost px-2 py-1 text-xs"
+                        title="Engine logs"
+                        onClick={() => setLogsFor({ id: b.id, name: b.name })}
+                      >
+                        <ScrollText size={14} />
+                      </button>
+                    </>
+                  )}
+                  <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openEdit(b)}>
                     Edit
                   </button>
                   <button
@@ -264,6 +446,9 @@ export default function BackendsPage() {
                   ))}
                 </tbody>
               </table></div>
+              {b.process?.last_error && ["crashed", "quarantined", "backoff"].includes(b.process.phase) && (
+                <div className="rounded-lg bg-err/10 px-3 py-2 text-xs text-err">{b.process.last_error}</div>
+              )}
               {(b.detected_models?.length ?? 0) > 0 && (
                 <div className="flex flex-wrap items-center gap-2 border-t border-border/40 pt-3">
                   <span className="text-xs text-muted">Detected:</span>
@@ -322,9 +507,15 @@ export default function BackendsPage() {
                 />
               </Field>
             </div>
-            <Field label="Endpoint URL" hint="Base URL, e.g. http://127.0.0.1:11434 or http://gpu-01:8000">
-              <input className="input font-mono" value={editing.endpoint} onChange={(e) => upd(editing, { endpoint: e.target.value })} placeholder="http://…" />
-            </Field>
+            {editing.managed ? (
+              <div className="rounded-lg bg-panel2 px-3 py-2 text-xs text-muted">
+                Endpoint derived from the managed engine: <span className="font-mono text-text">http://{editing.managed.host === "0.0.0.0" ? "127.0.0.1" : editing.managed.host}:{editing.managed.port}</span>
+              </div>
+            ) : (
+              <Field label="Endpoint URL" hint="Base URL, e.g. http://127.0.0.1:11434 or http://gpu-01:8000">
+                <input className="input font-mono" value={editing.endpoint} onChange={(e) => upd(editing, { endpoint: e.target.value })} placeholder="http://…" />
+              </Field>
+            )}
             <div className="flex items-center gap-4">
               <label className="flex cursor-pointer items-center gap-2 text-xs text-text">
                 <input
@@ -368,6 +559,121 @@ export default function BackendsPage() {
                   : testing.ok
                     ? `Connected in ${fmtMs(testing.latency_ms)} — ${testing.models?.length ?? 0} models: ${(testing.models ?? []).slice(0, 6).join(", ")}`
                     : `Failed: ${testing.error ?? `status ${(testing as any).status ?? "?"}`}`}
+              </div>
+            )}
+            {editing.backend_type === "vllm" && !editing.remote && (
+              <div className="space-y-3 rounded-lg border border-accent/30 p-3">
+                <Toggle
+                  checked={!!editing.managed}
+                  onChange={(v) => {
+                    if (v) {
+                      const port = (editing.endpoint.match(/:(\d+)\/?$/)?.[1] ? parseInt(editing.endpoint.match(/:(\d+)\/?$/)![1], 10) : 8000) || 8000;
+                      // Wizard convenience: a managed vllm serves exactly one
+                      // resident model — seed the "auto" deployment when the
+                      // form still holds only blank defaults.
+                      const blank = editing.deployments.every((d) => !d.model_name);
+                      const deployments = blank
+                        ? [{ ...EMPTY_DEP, id: editing.deployments[0]?.id ?? "", name: `${editing.name || "vllm"}-auto`, model_name: "auto" }]
+                        : editing.deployments;
+                      upd(editing, {
+                        deployments,
+                        managed: {
+                          ...EMPTY_MANAGED,
+                          port,
+                          image: detect.data?.default_image ?? EMPTY_MANAGED.image,
+                          _envText: "",
+                          _argsText: "",
+                          _gpuText: "",
+                        } as ManagedForm,
+                      });
+                    } else {
+                      upd(editing, { managed: null });
+                    }
+                  }}
+                  label="loom manages the engine process on this machine"
+                />
+                {editing.managed && detect.data && !detect.data.supported && (
+                  <div className="rounded-lg bg-err/10 px-3 py-2 text-xs text-err">{detect.data.reason || "managed engines unsupported on this machine"}</div>
+                )}
+                {editing.managed && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <Field label="Launch mode">
+                        <Select
+                          value={editing.managed.mode}
+                          onChange={(v) => updManaged(editing, { mode: v })}
+                          options={[
+                            { value: "binary", label: `binary (venv)${detect.data && !detect.data.vllm_binary && !detect.data.python3 ? " — no python found" : ""}` },
+                            { value: "docker", label: `docker compose${detect.data && !detect.data.docker_compose ? " — not available" : ""}` },
+                          ]}
+                        />
+                      </Field>
+                      <Field label="Port">
+                        <input className="input" type="number" min={1} max={65535} value={editing.managed.port}
+                          onChange={(e) => updManaged(editing, { port: +e.target.value })} />
+                      </Field>
+                      <Field label="Restart policy">
+                        <Select
+                          value={editing.managed.restart_policy}
+                          onChange={(v) => updManaged(editing, { restart_policy: v })}
+                          options={[
+                            { value: "on-crash", label: "on-crash" },
+                            { value: "always", label: "always" },
+                            { value: "never", label: "never" },
+                          ]}
+                        />
+                      </Field>
+                    </div>
+                    <Field label="Model" hint="HuggingFace id or local path — e.g. Qwen/Qwen3-32B">
+                      <input className="input font-mono" value={editing.managed.model}
+                        onChange={(e) => updManaged(editing, { model: e.target.value })} placeholder="Qwen/Qwen3-32B" />
+                    </Field>
+                    {editing.managed.mode === "binary" ? (
+                      <Field label="Python interpreter" hint="absolute path inside a venv with vllm — empty = vllm/python3 from PATH">
+                        <input className="input font-mono" value={editing.managed.python}
+                          onChange={(e) => updManaged(editing, { python: e.target.value })} placeholder="/opt/vllm-venv/bin/python" />
+                      </Field>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <Field label="Image" hint="pinned tag — never latest">
+                          <input className="input font-mono" value={editing.managed.image}
+                            onChange={(e) => updManaged(editing, { image: e.target.value })} />
+                        </Field>
+                        <Field label="HF cache dir" hint="empty = host ~/.cache/huggingface">
+                          <input className="input font-mono" value={editing.managed.hf_cache}
+                            onChange={(e) => updManaged(editing, { hf_cache: e.target.value })} placeholder="~/.cache/huggingface" />
+                        </Field>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <Field label="GPU ids" hint="comma-separated, empty = all">
+                        <input className="input font-mono"
+                          value={(editing.managed as any)._gpuText ?? editing.managed.gpu_ids.join(",")}
+                          onChange={(e) => updManaged(editing, { _gpuText: e.target.value, gpu_ids: e.target.value.split(",").map((x) => parseInt(x.trim(), 10)).filter((n) => !isNaN(n)) })}
+                          placeholder="0,1" />
+                      </Field>
+                      <Field label="GPU mem utilization" hint="0 = engine default">
+                        <input className="input" type="number" min={0} max={1} step={0.05} value={editing.managed.gpu_memory_utilization}
+                          onChange={(e) => updManaged(editing, { gpu_memory_utilization: +e.target.value })} />
+                      </Field>
+                      <Field label="Max model len" hint="0 = engine default">
+                        <input className="input" type="number" min={0} value={editing.managed.max_model_len}
+                          onChange={(e) => updManaged(editing, { max_model_len: +e.target.value })} />
+                      </Field>
+                    </div>
+                    <Field label="Extra engine args" hint="one per line — e.g. --enable-prefix-caching">
+                      <textarea className="input font-mono text-xs" rows={3}
+                        value={(editing.managed as any)._argsText ?? editing.managed.extra_args.join("\n")}
+                        onChange={(e) => updManaged(editing, { _argsText: e.target.value, extra_args: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} />
+                    </Field>
+                    <Field label="Environment" hint="KEY=VALUE per line — e.g. HF_TOKEN=hf_…">
+                      <textarea className="input font-mono text-xs" rows={2}
+                        value={(editing.managed as any)._envText ?? envToText(editing.managed.env)}
+                        onChange={(e) => updManaged(editing, { _envText: e.target.value })} />
+                    </Field>
+                    <Toggle checked={editing.managed.autostart} onChange={(v) => updManaged(editing, { autostart: v })} label="start with the client (autostart)" />
+                  </div>
+                )}
               </div>
             )}
             <div className="space-y-3">
@@ -454,7 +760,7 @@ export default function BackendsPage() {
                 <button className="btn-ghost" onClick={() => setEditing(null)}>Cancel</button>
                 <button
                   className="btn-primary"
-                  disabled={!editing.name || !editing.endpoint || editing.deployments.some((d) => !d.name || !d.model_name)}
+                  disabled={!editing.name || (!editing.managed && !editing.endpoint) || editing.deployments.some((d) => !d.name || !d.model_name) || (!!editing.managed && (!editing.managed.model || !editing.managed.port))}
                   onClick={() => save.mutate(editing)}
                 >
                   {editing.id ? "Save" : "Add backend"}
@@ -469,10 +775,36 @@ export default function BackendsPage() {
         title="Delete backend"
         danger
         confirmLabel="Delete"
-        body={pendingDel ? `Delete backend "${pendingDel.name}" and all its deployments?` : ""}
+        body={pendingDel ? `Delete backend "${pendingDel.name}" and all its deployments?${(q.data?.backends ?? []).find((x) => x.id === pendingDel.id)?.managed ? " Its managed engine process will be stopped." : ""}` : ""}
         onConfirm={() => pendingDel && del.mutate(pendingDel.id)}
         onClose={() => setPendingDel(null)}
       />
+      <LogsModal target={logsFor} onClose={() => setLogsFor(null)} />
     </div>
+  );
+}
+
+function LogsModal({ target, onClose }: { target: { id: string; name: string } | null; onClose: () => void }) {
+  const q = useQuery({
+    queryKey: ["proc-logs", target?.id],
+    queryFn: () => api.get<{ lines: string[] }>(`/local/api/backends/${target!.id}/process/logs?tail=300`),
+    enabled: !!target,
+    refetchInterval: 4000,
+  });
+  return (
+    <Modal open={!!target} title={`Engine logs — ${target?.name ?? ""}`} onClose={onClose} wide>
+      {q.isLoading ? (
+        <Spinner />
+      ) : q.isError ? (
+        <div className="rounded-lg bg-err/10 px-3 py-2 text-sm text-err">{(q.error as any)?.message ?? "failed to load logs"}</div>
+      ) : (q.data?.lines ?? []).length === 0 ? (
+        <Empty msg="No log output yet." />
+      ) : (
+        <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded-lg bg-panel2 p-3 font-mono text-[11px] leading-relaxed text-text">
+          {(q.data?.lines ?? []).join("\n")}
+        </pre>
+      )}
+      <p className="mt-2 text-[11px] text-muted">last 300 lines · refreshes every 4s</p>
+    </Modal>
   );
 }

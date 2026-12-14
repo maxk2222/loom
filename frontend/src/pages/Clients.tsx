@@ -4,6 +4,7 @@ import { useState, type FormEvent } from "react";
 import { api, copyText } from "../lib/api";
 import { Badge, Card, ConfirmModal, Field, Modal, Spinner } from "../components/ui";
 import type { ClientRow } from "../lib/types";
+import ManagedEngines from "../components/ManagedEngines";
 import { fmtPct, fmtTs } from "../lib/format";
 
 function CopyCmd({ cmd, hint }: { cmd: string; hint?: string }) {
@@ -51,6 +52,7 @@ export default function ClientsPage() {
     await q.refetch();
   };
   const [pendingRemove, setPendingRemove] = useState<{ id: string; name: string } | null>(null);
+  const [managedFor, setManagedFor] = useState<ClientRow | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const remove = async () => {
     if (!pendingRemove) return;
@@ -135,6 +137,10 @@ export default function ClientsPage() {
                   <td className="td text-muted">{c.last_seen_at ? fmtTs(c.last_seen_at) : "—"}</td>
                   <td className="td text-right">
                     <span className="inline-flex gap-2">
+                      <button className="btn-outline py-1 text-xs" onClick={() => setManagedFor(c)}
+                        title="Manage vLLM engines on this client (start/stop/configure remotely)">
+                        Engines
+                      </button>
                       {c.online && (
                         c.platform?.endsWith("-container") ? (
                           <button className="btn-outline py-1 text-xs opacity-50 cursor-not-allowed" disabled
@@ -246,6 +252,14 @@ export default function ClientsPage() {
         onConfirm={() => setNotice(null)}
         onClose={() => setNotice(null)}
       />
+      {managedFor && (
+        <ManagedEngines
+          clientId={managedFor.id}
+          clientName={managedFor.name}
+          online={managedFor.online}
+          onClose={() => setManagedFor(null)}
+        />
+      )}
     </div>
   );
 }

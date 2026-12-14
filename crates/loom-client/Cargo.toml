@@ -56,6 +56,9 @@ prost.workspace = true
 rustls-native-certs.workspace = true
 rustls-pemfile.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target."cfg(target_os = \"macos\")".dependencies]
 core-foundation = { version = "0.10", optional = true }
 objc2 = { version = "0.6", optional = true }
@@ -68,6 +71,7 @@ tray = ["dep:tray-icon", "dep:image", "dep:core-foundation", "dep:objc2", "dep:o
 
 [dev-dependencies]
 loom-testkit.workspace = true
+tempfile.workspace = true
 
 [[bin]]
 name = "loom-client"
