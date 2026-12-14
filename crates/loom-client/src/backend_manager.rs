@@ -35,6 +35,9 @@ struct Inner {
     /// Handles the recovery task needs (admission gate + report pushes);
     /// installed by `spawn_health_loop`.
     recovery_ctx: std::sync::Mutex<Option<RecoveryCtx>>,
+    /// Managed-engine supervision — backends whose engine is intentionally
+    /// or transiently down must not be probed/warmed as if they crashed.
+    procs: std::sync::RwLock<Option<crate::process_manager::ProcessManager>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +107,7 @@ impl BackendManager {
                 cancel: CancellationToken::new(),
                 tracker: crate::recovery::FailureTracker::new(Default::default()),
                 recovery_ctx: std::sync::Mutex::new(None),
+                procs: std::sync::RwLock::new(None),
             }),
         }
     }
@@ -111,6 +115,35 @@ impl BackendManager {
     /// Wire the sysmon stats handle so auto-load can check GPU headroom.
     pub async fn set_sys_stats(&self, s: crate::sysmon::SharedStats) {
         *self.inner.sys_stats.write().await = Some(s);
+    }
+
+    /// Wire the process manager — managed backends consult engine phase
+    /// before probing.
+    pub fn set_procs(&self, p: crate::process_manager::ProcessManager) {
+        *self.inner.procs.write().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    }
+
+    /// Managed backend whose engine is not in a serving phase (stopped,
+    /// starting, backoff, quarantined, crashed): probing would spam a dead
+    /// or not-yet-up endpoint with connection-refused noise, readiness must
+    /// report down regardless, and the warm logic must not hammer loads
+    /// into an engine the supervisor is intentionally holding down.
+    /// `None` (unknown/unmanaged) probes normally.
+    fn managed_engine_down(&self, backend_id: &str) -> bool {
+        let pm = self
+            .inner
+            .procs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(pm) = pm else { return false };
+        let Some(st) = pm.state(backend_id) else {
+            return false;
+        };
+        !matches!(
+            st.phase,
+            crate::process_manager::Phase::Running | crate::process_manager::Phase::Starting
+        )
     }
 
     /// True while GPU VRAM is over the configured `gpu_vram_pct` limit —
@@ -264,43 +297,53 @@ impl BackendManager {
                 if !be.cfg.enabled {
                     continue;
                 }
-                let h = be.adapter.health().await;
-                *be.health.write().await = h;
-                // Err = installed-set unknown → permissive rather than a
-                // wrong "not installed" conclusion on a flaky list call.
-                let installed = be.adapter.list_models().await.ok();
-                if let Some(m) = &installed {
-                    *be.models.write().await = m.clone();
-                }
-                let loaded = if be.cfg.remote {
-                    None
+                if self.managed_engine_down(&bid) {
+                    // Engine intentionally/transitionally down: force Down
+                    // (readiness + warm logic key off health) without
+                    // probing — connection-refused spam against a supervised
+                    // engine is pure noise, and a stopped engine must never
+                    // receive warm loads.
+                    *be.health.write().await = Health::Down;
+                    (Health::Down, None, None, None, Vec::new(), be.cfg.remote)
                 } else {
-                    be.adapter.loaded_models().await
-                };
-                *be.loaded.write().await = loaded.clone();
-                let bindable = if be.cfg.remote {
-                    None
-                } else {
-                    be.adapter.bindable_models().await
-                };
-                *be.bindable.write().await = bindable.clone();
-                let installed_bindable: Vec<String> = if be.cfg.remote {
-                    Vec::new()
-                } else {
-                    match be.adapter.bindable_installed().await {
-                        Some(v) => v,
-                        None => installed.clone().unwrap_or_default(),
+                    let h = be.adapter.health().await;
+                    *be.health.write().await = h;
+                    // Err = installed-set unknown → permissive rather than a
+                    // wrong "not installed" conclusion on a flaky list call.
+                    let installed = be.adapter.list_models().await.ok();
+                    if let Some(m) = &installed {
+                        *be.models.write().await = m.clone();
                     }
-                };
-                *be.bindable_installed.write().await = installed_bindable.clone();
-                (
-                    h,
-                    installed,
-                    loaded,
-                    bindable,
-                    installed_bindable,
-                    be.cfg.remote,
-                )
+                    let loaded = if be.cfg.remote {
+                        None
+                    } else {
+                        be.adapter.loaded_models().await
+                    };
+                    *be.loaded.write().await = loaded.clone();
+                    let bindable = if be.cfg.remote {
+                        None
+                    } else {
+                        be.adapter.bindable_models().await
+                    };
+                    *be.bindable.write().await = bindable.clone();
+                    let installed_bindable: Vec<String> = if be.cfg.remote {
+                        Vec::new()
+                    } else {
+                        match be.adapter.bindable_installed().await {
+                            Some(v) => v,
+                            None => installed.clone().unwrap_or_default(),
+                        }
+                    };
+                    *be.bindable_installed.write().await = installed_bindable.clone();
+                    (
+                        h,
+                        installed,
+                        loaded,
+                        bindable,
+                        installed_bindable,
+                        be.cfg.remote,
+                    )
+                }
             };
 
             let dep_ids: Vec<String> = {

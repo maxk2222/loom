@@ -432,7 +432,8 @@ pub struct ManagedConfig {
     /// Model to serve (HF id or local path), e.g. "Qwen/Qwen3-32B".
     #[serde(default)]
     pub model: String,
-    /// Port the engine listens on. 0 = auto-scan starting at 8000.
+    /// Port the engine listens on — must be explicit; there is no
+    /// auto-scan (the endpoint URL is derived from this port).
     #[serde(default)]
     pub port: u16,
     /// Bind host for the engine listener — loopback by default so the
@@ -519,7 +520,18 @@ impl ManagedConfig {
             args.push("--served-model-name".into());
             args.push(self.served_model_name.trim().to_string());
         }
-        args.extend(self.extra_args.iter().cloned());
+        // Extra args are shlex-tokenized per entry: a line like
+        // `--max-model-len 32768` becomes two argv entries, quotes group
+        // values with spaces. Tokenization only — nothing is ever
+        // shell-evaluated (no expansion, no substitution). Unparseable
+        // entries (unbalanced quotes) are dropped; validate() rejects them
+        // up-front so they never reach here in practice.
+        for entry in &self.extra_args {
+            match shlex::split(entry) {
+                Some(parts) => args.extend(parts),
+                None => args.push(entry.clone()),
+            }
+        }
         args
     }
 
@@ -573,6 +585,14 @@ impl ManagedConfig {
             if a.trim().is_empty() {
                 return Err("managed.extra_args must not contain empty entries".into());
             }
+            if shlex::split(a).is_none() {
+                return Err(format!(
+                    "managed.extra_args entry has unbalanced quotes: '{a}'"
+                ));
+            }
+        }
+        if self.port == 0 {
+            return Err("managed.port must be an explicit port (1-65535)".into());
         }
         Ok(())
     }
@@ -1046,6 +1066,54 @@ mod desired_backends_tests {
         let deps = b.deployments.as_ref().expect("deployments");
         assert_eq!(deps[0].id, "d-1");
         assert!(deps[0].enabled);
+    }
+
+    /// Extra args are shlex-tokenized per entry — a flag+value line becomes
+    /// two argv entries, quotes group values, unbalanced quotes surface in
+    /// validate() before they can crash-loop an engine.
+    #[test]
+    fn extra_args_shlex_tokenized() {
+        let mut m = ManagedConfig {
+            mode: ManagedMode::Binary,
+            autostart: false,
+            model: "m".into(),
+            port: 8000,
+            host: "127.0.0.1".into(),
+            python: String::new(),
+            image: String::new(),
+            gpu_ids: vec![],
+            gpu_memory_utilization: 0.0,
+            max_model_len: 0,
+            extra_args: vec![
+                "--max-model-len 32768".into(),
+                "--tokenizer \"/path with space/tok\"".into(),
+                "--enable-prefix-caching".into(),
+            ],
+            env: Default::default(),
+            restart_policy: "on-crash".into(),
+            hf_cache: String::new(),
+            served_model_name: String::new(),
+        };
+        let args = m.engine_args("127.0.0.1", 8000);
+        // argv tail after the fixed prefix: shlex-split flag/value pairs,
+        // quoted values grouped, bare flags verbatim.
+        let pos = args.iter().position(|a| a == "--max-model-len").unwrap();
+        assert_eq!(
+            &args[pos..],
+            [
+                "--max-model-len",
+                "32768",
+                "--tokenizer",
+                "/path with space/tok",
+                "--enable-prefix-caching",
+            ]
+        );
+        assert!(m.validate().is_ok());
+        m.extra_args.push("--unbalanced 'quote".into());
+        assert!(m.validate().unwrap_err().contains("unbalanced"));
+        m.extra_args.pop();
+        m.port = 0;
+        assert!(m.validate().unwrap_err().contains("port"));
     }
 
     /// Older servers/clients: payloads without the backends key must still

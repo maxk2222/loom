@@ -661,7 +661,7 @@ export default function BackendsPage() {
                           onChange={(e) => updManaged(editing, { max_model_len: +e.target.value })} />
                       </Field>
                     </div>
-                    <Field label="Extra engine args" hint="one per line — e.g. --enable-prefix-caching">
+                    <Field label="Extra engine args" hint="one per line, shell-style quoting — e.g. --max-model-len 32768">
                       <textarea className="input font-mono text-xs" rows={3}
                         value={(editing.managed as any)._argsText ?? editing.managed.extra_args.join("\n")}
                         onChange={(e) => updManaged(editing, { _argsText: e.target.value, extra_args: e.target.value.split("\n").map((x) => x.trim()).filter(Boolean) })} />

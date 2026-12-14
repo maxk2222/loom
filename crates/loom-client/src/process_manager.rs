@@ -293,7 +293,11 @@ impl ProcessManager {
             rt.update(|s| s.engine_port = m.port);
 
             let attached = self.reattach(&rt, &dir, &m).await;
-            let initial_desired = attached || m.autostart;
+            // Operator/server power intent outranks autostart: the file is
+            // written by start()/stop(), so a client restart converges to
+            // the last explicit power state instead of briefly booting an
+            // engine the operator deliberately stopped. No file = autostart.
+            let initial_desired = attached || read_desired_power(&dir).unwrap_or(m.autostart);
             rt.desired.store(initial_desired, Ordering::SeqCst);
             rt.update(|s| s.desired_running = initial_desired);
 
@@ -529,16 +533,36 @@ impl ProcessManager {
                         warn!(backend = %rt.backend_id, error = %e, "engine spawn failed");
                         let mut crashes = rt.crash_times.lock().unwrap_or_else(|e| e.into_inner());
                         crashes.push_back(Instant::now());
+                        while crashes.front().is_some_and(|t| t.elapsed() > CRASH_WINDOW) {
+                            crashes.pop_front();
+                        }
                         let count = crashes.len();
                         drop(crashes);
-                        let idx = count.saturating_sub(1).min(BACKOFF_SECS.len() - 1);
-                        *rt.backoff_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Instant::now() + Duration::from_secs(BACKOFF_SECS[idx]));
-                        rt.update(|s| {
-                            s.phase = Phase::Backoff;
-                            s.last_error = e.to_string();
-                            s.started_at_ms = None;
-                        });
+                        // Spawn failures count toward quarantine exactly like
+                        // crashes: a config error (missing binary, broken
+                        // compose) can never self-heal, and even a transient
+                        // cause (docker daemon down) deserves a stopped
+                        // operator-visible state after repeated failure
+                        // rather than an infinite silent retry loop.
+                        if count >= CRASH_QUARANTINE {
+                            rt.update(|s| {
+                                s.phase = Phase::Quarantined;
+                                s.last_error = format!(
+                                    "{CRASH_QUARANTINE} spawn failures inside {}min — quarantined until manual start (last: {e})",
+                                    CRASH_WINDOW.as_secs() / 60,
+                                );
+                                s.started_at_ms = None;
+                            });
+                        } else {
+                            let idx = count.saturating_sub(1).min(BACKOFF_SECS.len() - 1);
+                            *rt.backoff_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(Instant::now() + Duration::from_secs(BACKOFF_SECS[idx]));
+                            rt.update(|s| {
+                                s.phase = Phase::Backoff;
+                                s.last_error = e.to_string();
+                                s.started_at_ms = None;
+                            });
+                        }
                     }
                 }
                 self.inner.changed.notify_one();
@@ -577,6 +601,7 @@ impl ProcessManager {
             .clear();
         *rt.backoff_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
         rt.desired.store(true, Ordering::SeqCst);
+        write_desired_power(&self.backend_dir(backend_id), true);
         rt.update(|s| {
             s.desired_running = true;
             if matches!(
@@ -594,6 +619,7 @@ impl ProcessManager {
     pub async fn stop(&self, backend_id: &str) -> Result<(), String> {
         let rt = self.rt(backend_id)?;
         rt.desired.store(false, Ordering::SeqCst);
+        write_desired_power(&self.backend_dir(backend_id), false);
         rt.update(|s| s.desired_running = false);
         self.inner.changed.notify_one();
         Ok(())
@@ -782,7 +808,15 @@ pub fn pid_alive(pid: u32) -> bool {
 /// recorded may itself be a short-lived wrapper.
 #[cfg(unix)]
 fn group_alive(pgid: u32) -> bool {
-    unsafe { libc::kill(-(pgid as i32), 0) == 0 }
+    // EPERM means the group exists but is owned by someone else — for a
+    // liveness probe that is still *alive* (standard kill(2) idiom).
+    // ESRCH is the only "dead" answer; zombies count as alive until reaped,
+    // which the wait task handles promptly for self-spawned children.
+    let rc = unsafe { libc::kill(-(pgid as i32), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(not(unix))]
@@ -833,6 +867,22 @@ fn read_state_file(dir: &Path) -> Option<StateFile> {
         started_at_ms: v["started_at_ms"].as_u64().unwrap_or(0),
         marker: v["marker"].as_str().unwrap_or("").to_string(),
     })
+}
+
+fn write_desired_power(dir: &Path, running: bool) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join("desired_power"), if running { "1" } else { "0" });
+}
+
+fn read_desired_power(dir: &Path) -> Option<bool> {
+    match std::fs::read_to_string(dir.join("desired_power"))
+        .ok()?
+        .trim()
+    {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
 fn write_state_file(dir: &Path, sf: &StateFile) {

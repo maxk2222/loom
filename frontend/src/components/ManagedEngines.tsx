@@ -313,7 +313,7 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
               </Field>
             )}
             <div className="col-span-2">
-              <Field label="Extra vLLM args (one per line)">
+              <Field label="Extra vLLM args (one per line, shell-style quoting)">
                 <textarea className="input font-mono text-xs" rows={3} placeholder="--max-model-len 32768" value={editing.form.extraArgs}
                   onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, extraArgs: ev.target.value } })} />
               </Field>
