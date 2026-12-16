@@ -367,6 +367,39 @@ if [[ "$OS" == "Linux" ]]; then
   chmod 750 "$CONFIG_DIR"
   id -u loom-client &>/dev/null || useradd -r -d "$DATA_DIR" -s /usr/sbin/nologin loom-client
 
+  # Managed engines in docker mode need daemon access. The service user
+  # cannot grant this to itself at runtime (by design — anything else
+  # would be a privilege-escalation hole), so the installer — running as
+  # root anyway — does it once. Docker installed later than the client?
+  # Re-running this script applies the membership.
+  if getent group docker >/dev/null 2>&1; then
+    if id -nG loom-client | grep -qw docker; then
+      echo ">> loom-client already in docker group"
+    else
+      usermod -aG docker loom-client
+      echo ">> loom-client added to docker group (managed engines can reach the daemon)"
+      # Group membership only applies to NEW processes — bounce the service
+      # when it is already running, otherwise the fix silently does nothing
+      # until the next reboot/update.
+      if systemctl is-active --quiet loom-client 2>/dev/null; then
+        systemctl restart loom-client
+        echo ">> loom-client restarted to pick up the docker group"
+      fi
+    fi
+    # Verify end-to-end so a broken docker install surfaces at install time,
+    # not at the first compose-up.
+    if command -v docker >/dev/null 2>&1; then
+      if runuser -u loom-client -- docker info >/dev/null 2>&1; then
+        echo ">> docker daemon access verified for loom-client"
+      else
+        echo "!! loom-client cannot reach the docker daemon yet — check 'docker info' as root" >&2
+      fi
+    fi
+  else
+    echo ">> no docker installation found — docker-mode engines unavailable (binary mode unaffected)."
+    echo "   After installing docker, re-run this script to grant daemon access."
+  fi
+
   # The daemon binary lives in the data dir on purpose: the systemd unit uses
   # ProtectSystem=strict, which makes ${PREFIX} read-only — a binary under
   # ReadWritePaths is the only location the self-updater may swap in place.
