@@ -88,25 +88,32 @@ pub fn run() -> Result<()> {
         // a bare CFRunLoop pump does NOT open menus or fire actions.
         let distant_past = NSDate::distantPast();
         loop {
-            while let Some(ev) = unsafe {
-                app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                    NSEventMask::Any,
-                    Some(&distant_past),
-                    NSDefaultRunLoopMode,
-                    true,
-                )
-            } {
-                app.sendEvent(&ev);
-            }
-            app.updateWindows();
-            if let Ok(ev) = tray_rx.try_recv() {
-                if matches!(ev, TrayIconEvent::DoubleClick { .. }) {
-                    open_ui();
+            // CRITICAL: every AppKit call below autoreleases ObjC objects on
+            // this thread. A real application's run loop drains the pool once
+            // per iteration — this hand-rolled loop must do it explicitly, or
+            // every autoreleased NSArray/NSString accumulates forever
+            // (measured: ~1 object per 30ms iteration → gigabytes within days).
+            objc2::rc::autoreleasepool(|_pool| {
+                while let Some(ev) = unsafe {
+                    app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                        NSEventMask::Any,
+                        Some(&distant_past),
+                        NSDefaultRunLoopMode,
+                        true,
+                    )
+                } {
+                    app.sendEvent(&ev);
                 }
-            }
-            if let Ok(ev) = menu_rx.try_recv() {
-                handle_menu(ev, &open_id, &quit_id);
-            }
+                app.updateWindows();
+                if let Ok(ev) = tray_rx.try_recv() {
+                    if matches!(ev, TrayIconEvent::DoubleClick { .. }) {
+                        open_ui();
+                    }
+                }
+                if let Ok(ev) = menu_rx.try_recv() {
+                    handle_menu(ev, &open_id, &quit_id);
+                }
+            });
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     }
