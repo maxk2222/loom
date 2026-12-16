@@ -316,6 +316,9 @@ impl Agent for MockAgentServer {
                         format!("lease_usage:{}:{}", l.request_id, l.tokens_used)
                     }
                     client_envelope::Msg::Pong(_) => continue,
+                    client_envelope::Msg::ManagedLogsResponse(r) => {
+                        format!("managed_logs:{}:{}", r.request_id, r.lines.len())
+                    }
                     client_envelope::Msg::Hello(_) => "hello_dup".to_string(),
                 };
                 inner.captured.lock().await.push(tag);

@@ -1285,6 +1285,10 @@ pub struct ManagedDetect {
     pub in_container: bool,
     pub docker_compose: bool,
     pub docker_version: String,
+    /// The CLI existing is not enough — the daemon socket must be reachable
+    /// (group membership!). When false, docker_error carries the why.
+    pub docker_accessible: bool,
+    pub docker_error: String,
     pub vllm_binary: bool,
     pub python3: bool,
     pub default_image: String,
@@ -1301,6 +1305,37 @@ pub async fn detect() -> ManagedDetect {
         _ => String::new(),
     };
     let docker_compose = !docker_version.is_empty();
+    // CLI presence says nothing about daemon access — probe the socket.
+    // `docker info` is the cheap canonical check; permission-denied on
+    // /var/run/docker.sock is the classic missing-docker-group failure.
+    let (docker_accessible, docker_error) = if docker_compose {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::process::Command::new("docker")
+                .args(["info", "--format", "{{.ServerVersion}}"])
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(o)) if o.status.success() => (true, String::new()),
+            Ok(Ok(o)) => {
+                let e = String::from_utf8_lossy(&o.stderr);
+                let first = e.lines().next().unwrap_or("docker daemon unreachable");
+                let hint = if e.contains("permission denied") {
+                    format!("{first} — add the client user to the docker group: sudo usermod -aG docker $USER && restart the client service")
+                } else {
+                    first.to_string()
+                };
+                (false, hint)
+            }
+            _ => (
+                false,
+                "docker daemon probe timed out or failed to spawn".into(),
+            ),
+        }
+    } else {
+        (false, String::new())
+    };
     let vllm_binary = which("vllm").is_some();
     let python3 = which("python3").is_some();
     let unix = cfg!(unix);
@@ -1318,6 +1353,8 @@ pub async fn detect() -> ManagedDetect {
         in_container,
         docker_compose,
         docker_version,
+        docker_accessible,
+        docker_error,
         vllm_binary,
         python3,
         default_image: "vllm/vllm-openai:v0.11.0".into(),

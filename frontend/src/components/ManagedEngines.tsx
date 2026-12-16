@@ -85,6 +85,32 @@ function fmtAgo(ms?: number): string {
   return `${Math.floor(s / 3600)}h ago`;
 }
 
+
+function LogsViewer({ clientId, backend, onClose }: { clientId: string; backend: { id: string; name: string }; onClose: () => void }) {
+  const q = useQuery({
+    queryKey: ["managed-logs", clientId, backend.id],
+    queryFn: () => api.get<{ lines: string[] }>(`/api/clients/${clientId}/managed/${backend.id}/logs?tail=300`),
+    refetchInterval: 3000,
+    retry: false,
+  });
+  const ref = useState(() => ({ el: null as HTMLPreElement | null }))[0];
+  return (
+    <Modal open title={`logs — ${backend.name}`} onClose={onClose} wide>
+      {q.isLoading && <Spinner />}
+      {q.error && <div className="rounded-lg bg-err/10 px-3 py-2 text-xs text-err">{q.error instanceof Error ? q.error.message : "log pull failed"}</div>}
+      {q.data && (
+        <pre
+          ref={(el) => { if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 200) el.scrollTop = el.scrollHeight; ref.el = el; }}
+          className="max-h-[60vh] overflow-auto rounded-lg bg-black/40 p-3 font-mono text-[11px] leading-relaxed text-text/90"
+        >
+          {q.data.lines.length ? q.data.lines.join("\n") : "(no log output yet)"}
+        </pre>
+      )}
+      <div className="mt-2 text-[10px] text-muted">tail 300 · refreshes every 3 s · pulled live from the client — nothing is stored on the server</div>
+    </Modal>
+  );
+}
+
 export default function ManagedEngines({ clientId, clientName, online, onClose }: {
   clientId: string;
   clientName: string;
@@ -100,6 +126,7 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
   const invalidate = () => qc.invalidateQueries({ queryKey: ["managed", clientId] });
 
   const [editing, setEditing] = useState<{ id: string; form: FormState; isNew: boolean } | null>(null);
+  const [logsFor, setLogsFor] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState<ManagedEntry | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -250,6 +277,7 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
                       onClick={() => act.mutate({ path: `/api/clients/${clientId}/managed/${e.backend_id}/restart` })}>
                       Restart
                     </button>
+                    <button className="btn-secondary px-2 py-0.5 text-xs" onClick={() => setLogsFor({ id: e.backend_id, name: e.name ?? e.backend_id })}>Logs</button>
                     {!e.adoptable && (
                       <button className="btn-secondary px-2 py-0.5 text-xs" onClick={() => openEdit(e)}>Edit</button>
                     )}

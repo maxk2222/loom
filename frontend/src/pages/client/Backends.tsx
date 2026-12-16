@@ -79,6 +79,8 @@ interface DetectInfo {
   reason: string;
   docker_compose: boolean;
   docker_version: string;
+  docker_accessible: boolean;
+  docker_error: string;
   vllm_binary: boolean;
   python3: boolean;
   default_image: string;
@@ -594,6 +596,11 @@ export default function BackendsPage() {
                 />
                 {editing.managed && detect.data && !detect.data.supported && (
                   <div className="rounded-lg bg-err/10 px-3 py-2 text-xs text-err">{detect.data.reason || "managed engines unsupported on this machine"}</div>
+                )}
+                {editing.managed?.mode === "docker" && detect.data?.docker_compose && !detect.data?.docker_accessible && (
+                  <div className="rounded-lg bg-err/10 px-3 py-2 text-xs text-err">
+                    docker CLI is installed but the daemon socket is not reachable: {detect.data.docker_error}
+                  </div>
                 )}
                 {editing.managed && (
                   <div className="space-y-3">

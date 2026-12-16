@@ -1026,6 +1026,34 @@ impl Connector {
                         }
                     }
                 }
+                server_envelope::Msg::ManagedLogsRequest(req) => {
+                    // Admin pulls a log tail — answer inline; the read is a
+                    // bounded local file/docker-logs call, fast enough for
+                    // the control loop.
+                    let pm = self.state.procs.read().unwrap().clone();
+                    let resp = match pm {
+                        Some(pm) => match pm.logs(&req.backend_id, req.tail_lines as usize).await {
+                            Ok(lines) => loom_protocol::pb::ManagedLogsResponse {
+                                request_id: req.request_id,
+                                lines,
+                                error: String::new(),
+                            },
+                            Err(e) => loom_protocol::pb::ManagedLogsResponse {
+                                request_id: req.request_id,
+                                lines: vec![],
+                                error: e,
+                            },
+                        },
+                        None => loom_protocol::pb::ManagedLogsResponse {
+                            request_id: req.request_id,
+                            lines: vec![],
+                            error: "process manager not ready".into(),
+                        },
+                    };
+                    let _ = ctrl_tx.try_send(loom_protocol::pb::ClientEnvelope {
+                        msg: Some(client_envelope::Msg::ManagedLogsResponse(resp)),
+                    });
+                }
                 server_envelope::Msg::HelloAck(_) => {}
             }
         }

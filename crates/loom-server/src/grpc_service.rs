@@ -239,6 +239,9 @@ pub(crate) fn control_stream(
                         .update_lease_fp(&l.request_id, l.tokens_used)
                         .await;
                 }
+                client_envelope::Msg::ManagedLogsResponse(resp) => {
+                    this.sessions.complete_logs(resp).await;
+                }
                 client_envelope::Msg::Pong(_) => {}
                 client_envelope::Msg::Hello(_) => {}
             }

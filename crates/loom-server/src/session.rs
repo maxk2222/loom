@@ -6,7 +6,7 @@
 //!   pending assignment.
 
 use futures_util::Stream;
-use loom_protocol::pb::{DataFrame, ServerEnvelope};
+use loom_protocol::pb::{DataFrame, ManagedLogsResponse, ServerEnvelope};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ struct Inner {
     /// request_id -> correlator for the incoming RequestData stream pair:
     /// (inbound client stream, outbound server->client sender).
     pending_data: HashMap<String, oneshot::Sender<DataStreamPair>>,
+    /// request_id -> waiter for a managed-engine logs pull.
+    pending_logs: HashMap<String, oneshot::Sender<ManagedLogsResponse>>,
 }
 
 impl SessionManager {
@@ -81,6 +83,32 @@ impl SessionManager {
             .kicks
             .insert(client_id.to_string(), (session_id.to_string(), tx));
         rx
+    }
+
+    /// Arm a waiter for a managed-logs pull; the admin handler dispatches the
+    /// request and awaits the returned receiver.
+    pub async fn await_logs(&self, request_id: &str) -> oneshot::Receiver<ManagedLogsResponse> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .await
+            .pending_logs
+            .insert(request_id.to_string(), tx);
+        rx
+    }
+
+    /// Complete a pending managed-logs waiter. Late/unknown responses are
+    /// dropped silently.
+    pub async fn complete_logs(&self, resp: ManagedLogsResponse) {
+        if let Some(tx) = self
+            .inner
+            .lock()
+            .await
+            .pending_logs
+            .remove(&resp.request_id)
+        {
+            let _ = tx.send(resp);
+        }
     }
 
     /// Force a live session into its disconnect path. Returns false when the

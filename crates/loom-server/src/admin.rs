@@ -128,6 +128,7 @@ pub fn router(s: AdminState) -> Router {
             "/api/clients/{id}/managed/{bid}/restart",
             post(managed_restart),
         )
+        .route("/api/clients/{id}/managed/{bid}/logs", get(managed_logs))
         .route("/api/server/update", post(server_update))
         .route("/api/server/update-status", get(server_update_status))
         .route("/api/enroll-tokens", post(issue_enroll_token))
@@ -1379,6 +1380,52 @@ async fn managed_restart(
 /// DELETE …/managed/{bid} — removed=true; the client stops the engine and
 /// drops the backend (deployments leave inventory, server rows go stale
 /// through the usual path).
+/// Pull a tail of the managed engine's local log through the live control
+/// stream. Logs never leave the client unsolicited — this is an on-demand,
+/// admin-authenticated pull with an 8 s round-trip budget.
+async fn managed_logs(
+    State(s): State<AdminState>,
+    Path((cid, bid)): Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    use loom_protocol::pb::{server_envelope, ManagedLogsRequest, ServerEnvelope};
+    if !s.sessions.connected(&cid).await {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "client is offline".into()));
+    }
+    let tail: u32 = q
+        .get("tail")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        .clamp(1, 2000);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let rx = s.sessions.await_logs(&request_id).await;
+    let env = ServerEnvelope {
+        msg: Some(server_envelope::Msg::ManagedLogsRequest(
+            ManagedLogsRequest {
+                request_id: request_id.clone(),
+                backend_id: bid,
+                tail_lines: tail,
+            },
+        )),
+    };
+    if s.sessions.send(&cid, env).await.is_err() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "client is offline".into()));
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(8), rx).await {
+        Ok(Ok(resp)) if resp.error.is_empty() => Ok(Json(json!({"lines": resp.lines}))),
+        Ok(Ok(resp)) => Err((StatusCode::BAD_GATEWAY, resp.error)),
+        Ok(Err(_)) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "client dropped the logs request".into(),
+        )),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "logs request timed out — clients older than v0.12.19 cannot answer log pulls"
+                .into(),
+        )),
+    }
+}
+
 async fn delete_managed(
     State(s): State<AdminState>,
     Path((cid, bid)): Path<(String, String)>,

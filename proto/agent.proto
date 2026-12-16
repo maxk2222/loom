@@ -28,6 +28,7 @@ message ClientEnvelope {
     ErrorReport error_report = 8;
     Pong pong = 9;
     LeaseUsage lease_usage = 10;
+    ManagedLogsResponse managed_logs_response = 11;
   }
 }
 
@@ -39,6 +40,7 @@ message ServerEnvelope {
     CancelRequest cancel_request = 4;
     Ping ping = 5;
     NotesSync notes_sync = 6;
+    ManagedLogsRequest managed_logs_request = 7;
   }
 }
 
@@ -356,4 +358,23 @@ message FrameError {
   string code = 1;
   string message = 2;
   bool retryable = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Managed engine logs (on-demand pull, admin-initiated)
+// ---------------------------------------------------------------------------
+
+// Server asks the client for a tail of one managed engine's local log.
+// Logs never leave the client unsolicited — they are pulled only when an
+// admin opens the log viewer.
+message ManagedLogsRequest {
+  string request_id = 1;           // correlates request/response
+  string backend_id = 2;
+  uint32 tail_lines = 3;
+}
+
+message ManagedLogsResponse {
+  string request_id = 1;
+  repeated string lines = 2;
+  string error = 3;                // non-empty when the read failed
 }
