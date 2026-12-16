@@ -1293,6 +1293,9 @@ async fn put_managed(
                 }
             }
             // Masked secrets sent back verbatim = "unchanged", restore.
+            // The env map itself is authoritative from the form (absent keys
+            // ARE deletions) — undo the generic absent-key preservation for
+            // env specifically, otherwise no key could ever be removed.
             if let (Some(po), Some(env)) = (prev.as_object(), obj.get_mut("env")) {
                 if let (Some(pe), Some(eo)) = (
                     po.get("env").and_then(|v| v.as_object()),

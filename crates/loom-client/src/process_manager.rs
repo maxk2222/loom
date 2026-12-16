@@ -997,6 +997,7 @@ fn compose_file(
     hash: u64,
     backend_id: &str,
     hf_cache: &str,
+    cache_root: &Path,
 ) -> serde_json::Value {
     let args = cfg.engine_args("0.0.0.0", CONTAINER_PORT);
     let devices = if cfg.gpu_ids.is_empty() {
@@ -1008,6 +1009,11 @@ fn compose_file(
             "capabilities": ["gpu"],
         }])
     };
+    // JIT-compile caches (FlashInfer/Triton/vLLM artifacts) persist across
+    // container recreations — without them every engine restart recompiles
+    // kernels for minutes. They live in the backend dir: isolated per
+    // backend and cleaned up with it.
+    let jc = |name: &str| format!("{}/{name}", cache_root.join("jit-cache").display());
     serde_json::json!({
         "services": {
             "engine": {
@@ -1015,9 +1021,20 @@ fn compose_file(
                 "container_name": container_name(backend_id),
                 "command": args,
                 "ports": [format!("{}:{}:{}", cfg.host, cfg.port, CONTAINER_PORT)],
-                "volumes": [format!("{hf_cache}:/root/.cache/huggingface")],
+                "volumes": [
+                    format!("{hf_cache}:/root/.cache/huggingface"),
+                    format!("{}:/root/.cache/vllm", jc("vllm")),
+                    format!("{}:/root/.cache/flashinfer", jc("flashinfer")),
+                    format!("{}:/root/.triton", jc("triton")),
+                ],
                 "ipc": "host",
                 "environment": cfg.env,
+                // vLLM pins host memory (cudaHostAlloc/mlock) and spawns deep
+                // thread stacks — docker defaults are too small for big models.
+                "ulimits": {
+                    "memlock": {"soft": -1, "hard": -1},
+                    "stack": {"soft": 67108864, "hard": 67108864},
+                },
                 "labels": {
                     "loom.managed": "true",
                     "loom.backend": backend_id,
@@ -1180,7 +1197,10 @@ async fn start_docker(rt: &Arc<BackendRt>, dir: &Path, cfg: &ManagedConfig) -> R
     if let Err(e) = std::fs::create_dir_all(&hf_cache) {
         warn!(path = %hf_cache, error = %e, "hf cache dir not creatable — continuing anyway");
     }
-    let compose = compose_file(cfg, hash, &rt.backend_id, &hf_cache);
+    for sub in ["jit-cache/vllm", "jit-cache/flashinfer", "jit-cache/triton"] {
+        let _ = std::fs::create_dir_all(dir.join(sub));
+    }
+    let compose = compose_file(cfg, hash, &rt.backend_id, &hf_cache, dir);
     let raw = serde_json::to_vec_pretty(&compose).map_err(|e| e.to_string())?;
     tokio::fs::write(dir.join("docker-compose.yml"), raw)
         .await
@@ -1387,7 +1407,7 @@ mod tests {
         m.mode = ManagedMode::Docker;
         m.gpu_ids = vec![1, 2];
         m.env.insert("HF_TOKEN".into(), "secret".into());
-        let c = compose_file(&m, 42, "abcdef12-xxxx", "/hf");
+        let c = compose_file(&m, 42, "abcdef12-xxxx", "/hf", Path::new("/tmp/mb-test"));
         let svc = &c["services"]["engine"];
         assert_eq!(svc["image"].as_str().unwrap(), m.image);
         assert_eq!(svc["container_name"].as_str().unwrap(), "loom-mb-abcdef12");
@@ -1410,13 +1430,27 @@ mod tests {
         // container always binds 0.0.0.0:8000 internally
         let port_idx = cmd.iter().position(|a| *a == "--port").unwrap();
         assert_eq!(cmd[port_idx + 1], "8000");
+        // vLLM runtime requirements: memlock for pinned memory, big stacks
+        assert_eq!(svc["ulimits"]["memlock"]["soft"].as_i64().unwrap(), -1);
+        assert_eq!(svc["ulimits"]["stack"]["soft"].as_i64().unwrap(), 67108864);
+        // JIT caches persist across container recreation (per-backend isolated)
+        let vols: Vec<&str> = svc["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(vols.iter().any(|v| v.contains("jit-cache/flashinfer")));
+        assert!(vols.iter().any(|v| v.contains("jit-cache/triton")));
+        assert!(vols.iter().any(|v| v.contains("jit-cache/vllm")));
+        assert!(vols.iter().any(|v| v.starts_with("/hf:")));
     }
 
     #[test]
     fn compose_file_all_gpus_when_unset() {
         let mut m = managed("", 8100);
         m.mode = ManagedMode::Docker;
-        let c = compose_file(&m, 1, "abcdef12", "/hf");
+        let c = compose_file(&m, 1, "abcdef12", "/hf", Path::new("/tmp/mb-test"));
         let devs = &c["services"]["engine"]["deploy"]["resources"]["reservations"]["devices"][0];
         assert_eq!(devs["count"].as_str().unwrap(), "all");
         assert!(devs.get("device_ids").is_none());

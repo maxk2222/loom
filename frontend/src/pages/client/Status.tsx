@@ -5,7 +5,7 @@ import { AreaChart, Area, BarChart, Bar, ComposedChart, ResponsiveContainer, XAx
 import { Badge, Card, ConfirmModal, Field, Modal, Stat, WindowPicker } from "../../components/ui";
 import { CapacityChart, CapacityTile, useCapacitySeries } from "../../components/CapacityTile";
 import { TokenHeatmap } from "../../components/Heatmap";
-import { Check, Copy, Eye, EyeOff, Megaphone, RefreshCw, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Megaphone, Play, RefreshCw, Share2, Square, X } from "lucide-react";
 import type { ClientNote, ClientStatus } from "../../lib/types";
 import { fmtPct, fmtTs, fmtTimeS, fmtDayT, fmtUptime, fmtGiB, fmtNum, fmtMs } from "../../lib/format";
 
@@ -74,7 +74,7 @@ const LOCAL_ENDPOINTS = [
   { m: "GET", p: "/v1/models", d: "OpenAI model list" },
 ];
 
-interface LocalBackend { id: string; name: string; backend_type: string; deployments: { id: string; name: string; model_name: string; enabled: boolean }[] }
+interface LocalBackend { id: string; name: string; backend_type: string; managed?: { model: string; mode: string } | null; deployments: { id: string; name: string; model_name: string; enabled: boolean }[] }
 
 interface ApiKeyInfo { set: boolean; api_key: string; bind: string; user_set: boolean }
 
@@ -230,6 +230,109 @@ function ApiKeyCard() {
   );
 }
 
+
+interface ProcessState { phase: string; pid?: number; restarts: number; last_error?: string }
+
+const PHASE_TONE: Record<string, "ok" | "warn" | "err" | "muted"> = {
+  running: "ok", starting: "warn", backoff: "warn", stopped: "muted",
+  crashed: "err", quarantined: "err",
+};
+
+function ManagedEngineToggle({ backend }: { backend: LocalBackend }) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const st = useQuery({
+    queryKey: ["proc-state", backend.id],
+    queryFn: () => api.get<ProcessState>(`/local/api/backends/${backend.id}/process`),
+    refetchInterval: 3000,
+  });
+  const phase = st.data?.phase ?? "…";
+  const up = phase === "running" || phase === "starting" || phase === "backoff";
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      await api.post(`/local/api/backends/${backend.id}/process/${up ? "stop" : "start"}`, {});
+      qc.invalidateQueries({ queryKey: ["proc-state", backend.id] });
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex items-center gap-2.5 text-xs">
+      <button
+        className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+          up ? "bg-err/15 text-err hover:bg-err/25" : "bg-ok/15 text-ok hover:bg-ok/25"
+        }`}
+        disabled={busy}
+        onClick={toggle}
+        title={up ? "stop engine (frees VRAM)" : "start engine"}
+      >
+        {up ? <Square className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+        {up ? "Stop" : "Start"}
+      </button>
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span className="truncate font-medium text-text">{backend.name}</span>
+          <Badge tone={PHASE_TONE[phase] ?? "muted"}>{phase}</Badge>
+        </div>
+        <div className="truncate text-[10px] text-muted">{backend.managed?.model}</div>
+      </div>
+    </div>
+  );
+}
+
+function QuickControls() {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const backends = useQuery({
+    queryKey: ["client-backends"],
+    queryFn: () => api.get<{ backends: LocalBackend[] }>("/local/api/backends"),
+    refetchInterval: 8000,
+  });
+  const sharing = useQuery({
+    queryKey: ["client-sharing"],
+    queryFn: () => api.get<{ sharing_enabled: boolean }>("/local/api/sharing"),
+    refetchInterval: 5000,
+  });
+  const managedList = (backends.data?.backends ?? []).filter(b => b.managed);
+  const sharingOn = sharing.data?.sharing_enabled ?? false;
+  if (managedList.length === 0 && !sharing.data) return null;
+  const toggleSharing = async () => {
+    setBusy(true);
+    try {
+      await api.put("/local/api/sharing", { sharing_enabled: !sharingOn });
+      qc.invalidateQueries({ queryKey: ["client-sharing"] });
+      qc.invalidateQueries({ queryKey: ["client-status"] });
+    } finally { setBusy(false); }
+  };
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+        <div className="flex items-center gap-2.5 text-xs">
+          <button
+            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+              sharingOn ? "bg-err/15 text-err hover:bg-err/25" : "bg-ok/15 text-ok hover:bg-ok/25"
+            }`}
+            disabled={busy}
+            onClick={toggleSharing}
+            title={sharingOn ? "stop sharing — tier-2 gates close, no new server traffic" : "start sharing — server traffic accepted"}
+          >
+            {sharingOn ? <Square className="h-3 w-3" /> : <Share2 className="h-3 w-3" />}
+            {sharingOn ? "Stop" : "Start"}
+          </button>
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-text">Sharing</span>
+              <Badge tone={sharingOn ? "ok" : "muted"}>{sharingOn ? "enabled" : "off"}</Badge>
+            </div>
+            <div className="text-[10px] text-muted">tier-2 traffic from the server</div>
+          </div>
+        </div>
+        {managedList.length > 0 && <div className="h-8 w-px bg-border" />}
+        {managedList.map(b => <ManagedEngineToggle key={b.id} backend={b} />)}
+      </div>
+    </Card>
+  );
+}
+
 export default function ClientStatusPage() {
   // Shared window selector — one picker drives the capacity chart and the
   // request-history charts, matching the server overview behaviour.
@@ -274,6 +377,7 @@ export default function ClientStatusPage() {
         <Stat label="Sharing" value={<Badge tone={d?.sharing_enabled ? "ok" : "muted"}>{d?.sharing_enabled ? "enabled" : "off"}</Badge>} />
         <Stat label="Tier-2 slots free" value={`${totalFree}/${totalCap}`} />
       </div>
+      <QuickControls />
       <Card className="space-y-2 text-sm">
         <div className="flex justify-between"><span className="text-muted">Client name</span><span>{d?.name ?? "—"}</span></div>
         <div className="flex justify-between"><span className="text-muted">Version</span><span>{d?.version ?? "—"}</span></div>

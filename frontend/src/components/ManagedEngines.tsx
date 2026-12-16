@@ -25,6 +25,9 @@ interface ManagedEntry {
     restart_policy?: string;
     hf_cache?: string;
     served_model_name?: string;
+    env?: Record<string, string>;
+    gpu_ids?: number[];
+    max_model_len?: number;
   };
   deployments?: { id: string; name: string; model_name: string; enabled?: boolean }[];
   runtime?: {
@@ -54,12 +57,15 @@ interface FormState {
   hfCache: string;
   servedName: string;
   depName: string;
+  envText: string;
+  gpuIds: string;
+  maxModelLen: string;
 }
 
 const emptyForm: FormState = {
   name: "", mode: "docker", model: "", port: "8000", image: "vllm/vllm-openai:v0.11.0",
   python: "", gpuUtil: "0.9", extraArgs: "", autostart: true, restartPolicy: "on-crash",
-  hfCache: "", servedName: "", depName: "",
+  hfCache: "", servedName: "", depName: "", envText: "", gpuIds: "", maxModelLen: "",
 };
 
 function phaseTone(phase?: string): "ok" | "warn" | "err" | "muted" {
@@ -130,6 +136,9 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
         hfCache: m?.hf_cache ?? "",
         servedName: m?.served_model_name ?? "",
         depName: e.deployments?.[0]?.name ?? "",
+        envText: Object.entries(m?.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"),
+        gpuIds: (m?.gpu_ids ?? []).join(","),
+        maxModelLen: m?.max_model_len ? String(m.max_model_len) : "",
       },
     });
   };
@@ -155,6 +164,22 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
     if (f.python.trim()) managed.python = f.python.trim();
     if (f.hfCache.trim()) managed.hf_cache = f.hfCache.trim();
     if (f.servedName.trim()) managed.served_model_name = f.servedName.trim();
+    // env is authoritative for the map: keys removed here are deleted
+    // server-side; masked "•••" values round-trip as "unchanged".
+    const env: Record<string, string> = {};
+    for (const line of f.envText.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      const eq = t.indexOf("=");
+      if (eq < 1) return setErr(`env line without KEY= : "${t}"`);
+      env[t.slice(0, eq).trim()] = t.slice(eq + 1);
+    }
+    managed.env = env;
+    const gids = f.gpuIds.split(",").map((x) => x.trim()).filter(Boolean).map(Number);
+    if (gids.some((g) => !Number.isInteger(g) || g < 0)) return setErr("gpu ids must be comma-separated integers");
+    if (gids.length) managed.gpu_ids = gids;
+    const mml = Number(f.maxModelLen);
+    if (f.maxModelLen.trim() && Number.isInteger(mml) && mml > 0) managed.max_model_len = mml;
     const served = f.servedName.trim() || f.model.trim();
     const body: Record<string, unknown> = { name: f.name.trim(), managed };
     // Keep the deployment list stable on edit; seed a single deployment on
@@ -312,10 +337,24 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
                   onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, depName: ev.target.value } })} />
               </Field>
             )}
+            <Field label="GPU ids (comma-sep, empty = all)">
+              <input className="input font-mono" placeholder="0,1" value={editing.form.gpuIds}
+                onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, gpuIds: ev.target.value } })} />
+            </Field>
+            <Field label="Max model len (empty = engine default)">
+              <input className="input font-mono" placeholder="1048576" value={editing.form.maxModelLen}
+                onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, maxModelLen: ev.target.value } })} />
+            </Field>
             <div className="col-span-2">
               <Field label="Extra vLLM args (one per line, shell-style quoting)">
-                <textarea className="input font-mono text-xs" rows={3} placeholder="--max-model-len 32768" value={editing.form.extraArgs}
+                <textarea className="input font-mono text-xs" rows={3} placeholder="--enable-prefix-caching" value={editing.form.extraArgs}
                   onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, extraArgs: ev.target.value } })} />
+              </Field>
+            </div>
+            <div className="col-span-2">
+              <Field label="Environment (KEY=VALUE per line — secrets show as ••• and stay unchanged unless edited)">
+                <textarea className="input font-mono text-xs" rows={3} placeholder={"HF_TOKEN=hf_…\nVLLM_USE_RUST_FRONTEND=1"} value={editing.form.envText}
+                  onChange={(ev) => setEditing({ ...editing, form: { ...editing.form, envText: ev.target.value } })} />
               </Field>
             </div>
             <div className="col-span-2 flex items-center gap-2">
