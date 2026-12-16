@@ -1289,6 +1289,9 @@ pub struct ManagedDetect {
     /// (group membership!). When false, docker_error carries the why.
     pub docker_accessible: bool,
     pub docker_error: String,
+    /// First port in the 8000..8030 scan that is free on the loopback bind —
+    /// prefill for the wizard so users rarely think about ports at all.
+    pub free_port: u16,
     pub vllm_binary: bool,
     pub python3: bool,
     pub default_image: String,
@@ -1347,6 +1350,16 @@ pub async fn detect() -> ManagedDetect {
     } else {
         String::new()
     };
+    // Cheap probe: first loopback port in the common engine range that
+    // accepts a bind right now. Not a reservation — races are fine, the
+    // wizard only uses it as a prefill.
+    let mut free_port = 8000u16;
+    for p in 8000..8030u16 {
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            free_port = p;
+            break;
+        }
+    }
     ManagedDetect {
         supported,
         reason,
@@ -1355,6 +1368,7 @@ pub async fn detect() -> ManagedDetect {
         docker_version,
         docker_accessible,
         docker_error,
+        free_port,
         vllm_binary,
         python3,
         default_image: "vllm/vllm-openai:v0.11.0".into(),

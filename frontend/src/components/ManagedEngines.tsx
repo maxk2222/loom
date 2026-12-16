@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../lib/api";
 import { Badge, ConfirmModal, Field, Modal, Spinner, Toggle } from "./ui";
+import { EngineWizard, WizardResult } from "./EngineWizard";
 
 /** Server-admin control surface for client-managed vLLM engines.
  *  All operations are declarative: they write desired_config.backends and
@@ -86,6 +87,14 @@ function fmtAgo(ms?: number): string {
 }
 
 
+// Ports already claimed by other engines on the same client are the only
+// collision knowledge the server has — prefill past them.
+function firstFreePort(entries: ManagedEntry[]): number {
+  const used = new Set(entries.map((e) => e.managed?.port).filter((x): x is number => !!x));
+  for (let p = 8000; p < 8030; p++) if (!used.has(p)) return p;
+  return 8000;
+}
+
 function LogsViewer({ clientId, backend, onClose }: { clientId: string; backend: { id: string; name: string }; onClose: () => void }) {
   const q = useQuery({
     queryKey: ["managed-logs", clientId, backend.id],
@@ -168,6 +177,35 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
         maxModelLen: m?.max_model_len ? String(m.max_model_len) : "",
       },
     });
+  };
+
+  // Guided creation wizard — the expert form below stays for edits.
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardBusy, setWizardBusy] = useState(false);
+
+  const submitWizard = async (wr: WizardResult) => {
+    setWizardBusy(true);
+    setErr(null);
+    try {
+      const body: Record<string, unknown> = {
+        name: wr.name,
+        running: wr.startNow,
+        managed: { ...wr.managed },
+        deployments: [{
+          id: crypto.randomUUID(),
+          name: wr.deployment.name.trim() || wr.name,
+          model_name: "auto",
+          enabled: true,
+        }],
+      };
+      await api.put(`/api/clients/${clientId}/managed/${crypto.randomUUID()}`, body);
+      setWizardOpen(false);
+      invalidate();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWizardBusy(false);
+    }
   };
 
   const save = async () => {
@@ -300,12 +338,22 @@ export default function ManagedEngines({ clientId, clientName, online, onClose }
               );
             })}
             <div>
-              <button className="btn-primary" onClick={() => openEdit()}>+ New managed engine</button>
+              <button className="btn-primary" onClick={() => setWizardOpen(true)}>+ New managed engine</button>
             </div>
           </>
         )}
       </div>
 
+      {wizardOpen && (
+        <EngineWizard
+          open
+          onClose={() => setWizardOpen(false)}
+          onSubmit={submitWizard}
+          busy={wizardBusy}
+          initial={{ managed: { port: firstFreePort(entries) } }}
+          title="New managed engine"
+        />
+      )}
       {editing && (
         <Modal open title={editing.isNew ? "New managed engine" : "Edit managed engine"} onClose={() => setEditing(null)}>
           <div className="grid grid-cols-2 gap-3">

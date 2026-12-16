@@ -1420,8 +1420,7 @@ async fn managed_logs(
         )),
         Err(_) => Err((
             StatusCode::GATEWAY_TIMEOUT,
-            "logs request timed out — clients older than v0.12.19 cannot answer log pulls"
-                .into(),
+            "logs request timed out — clients older than v0.12.19 cannot answer log pulls".into(),
         )),
     }
 }

@@ -4,6 +4,8 @@ import { useState } from "react";
 import { api } from "../../lib/api";
 import { fmtMs } from "../../lib/format";
 import { Badge, Card, ConfirmModal, Empty, Field, Modal, PageHeader, Select, Spinner, Toggle } from "../../components/ui";
+import { EngineCard } from "../../components/EngineCard";
+import { EngineWizard, WizardResult } from "../../components/EngineWizard";
 
 interface CapsForm {
   vision?: boolean;
@@ -32,6 +34,7 @@ interface ManagedForm {
   mode: string;
   autostart: boolean;
   model: string;
+  served_model_name?: string;
   port: number;
   host: string;
   python: string;
@@ -238,6 +241,95 @@ export default function BackendsPage() {
     },
   });
 
+  // ---- engine wizard (managed vLLM: create + edit share one guided flow) ----
+  const [wizardFor, setWizardFor] = useState<null | { mode: "new" } | { mode: "edit"; backend: BackendForm }>(null);
+  const [wizardBusy, setWizardBusy] = useState(false);
+
+  const wizardInitial = (b: BackendForm): Partial<WizardResult> => ({
+    name: b.name,
+    managed: {
+      mode: b.managed!.mode,
+      autostart: b.managed!.autostart,
+      model: b.managed!.model,
+      served_model_name: b.managed!.served_model_name ?? "",
+      port: b.managed!.port,
+      host: b.managed!.host,
+      python: b.managed!.python,
+      image: b.managed!.image,
+      gpu_ids: b.managed!.gpu_ids,
+      gpu_memory_utilization: b.managed!.gpu_memory_utilization,
+      max_model_len: b.managed!.max_model_len,
+      extra_args: b.managed!.extra_args,
+      env: b.managed!.env,
+      restart_policy: b.managed!.restart_policy,
+      hf_cache: b.managed!.hf_cache,
+    },
+    deployment: b.deployments[0]
+      ? {
+          name: b.deployments[0].name,
+          max_concurrent: b.deployments[0].max_concurrent,
+          local_reserve: b.deployments[0].local_reserve,
+          tier2_max: b.deployments[0].tier2_max,
+          sharing_mode: b.deployments[0].sharing_mode,
+        }
+      : undefined,
+    startNow: false,
+  });
+
+  const submitWizard = async (wr: WizardResult) => {
+    setWizardBusy(true);
+    try {
+      const endpoint = `http://${wr.managed.host === "0.0.0.0" ? "127.0.0.1" : wr.managed.host}:${wr.managed.port}`;
+      if (wizardFor && wizardFor.mode === "edit") {
+        const b = wizardFor.backend;
+        const deps = b.deployments.length
+          ? [{ ...b.deployments[0], name: wr.deployment.name, max_concurrent: wr.deployment.max_concurrent, local_reserve: wr.deployment.local_reserve, tier2_max: wr.deployment.tier2_max, sharing_mode: wr.deployment.sharing_mode }, ...b.deployments.slice(1)]
+          : [{ ...EMPTY_DEP, id: "", name: wr.deployment.name, model_name: "auto" }];
+        await api.put(`/local/api/backends/${b.id}`, {
+          backend: { ...b, api_key: "", name: wr.name, endpoint, deployments: deps, managed: { ...wr.managed } },
+        });
+      } else {
+        const res = await api.post<{ id?: string }>("/local/api/backends", {
+          backend: {
+            ...EMPTY_BACKEND,
+            id: "",
+            name: wr.name,
+            backend_type: "vllm",
+            endpoint,
+            deployments: [{
+              ...EMPTY_DEP,
+              id: "",
+              name: wr.deployment.name || wr.name,
+              model_name: "auto",
+              max_concurrent: wr.deployment.max_concurrent,
+              local_reserve: wr.deployment.local_reserve,
+              tier2_max: wr.deployment.tier2_max,
+              sharing_mode: wr.deployment.sharing_mode,
+            }],
+            managed: { ...wr.managed },
+          },
+        });
+        if (wr.startNow && res?.id) {
+          // autostart already covers this in most cases — explicit start is
+          // still fired so startNow=false+autostart off stays consistent.
+          await api.post(`/local/api/backends/${res.id}/process/start`, {}).catch(() => {});
+        }
+      }
+      if (wizardFor && wizardFor.mode === "edit" && wr.startNow) {
+        await api.post(`/local/api/backends/${wizardFor.backend.id}/process/start`, {}).catch(() => {});
+      }
+      qc.invalidateQueries({ queryKey: ["client-backends"] });
+      setWizardFor(null);
+    } finally {
+      setWizardBusy(false);
+    }
+  };
+
+  const hfProbe = async (model: string) =>
+    api.get<{ ok: boolean; error?: string; gated?: boolean; weights_bytes?: number | null; note?: string }>(
+      `/local/api/hf-model-info?model=${encodeURIComponent(model)}`,
+    );
+
   // One-click deploy of a detected model: append a deployment with fleet
   // defaults to the backend and save it in place.
   const addModel = useMutation({
@@ -307,31 +399,87 @@ export default function BackendsPage() {
     setEditing(seeded);
   };
 
+  const allBackends = q.data?.backends ?? [];
+  const engines = allBackends.filter((b) => b.managed);
+  const external = allBackends.filter((b) => !b.managed);
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Backends & models"
         desc="Inference backends running on this workstation"
         actions={
-          <>
-            <button className="btn-outline" onClick={probe}>
-              <RefreshCw size={15} /> Re-probe
-            </button>
-            <button className="btn-primary" onClick={() => setEditing({ ...EMPTY_BACKEND, deployments: [{ ...EMPTY_DEP }] })}>
-              <Plus size={15} /> Add backend
-            </button>
-          </>
+          <button className="btn-outline" onClick={probe}>
+            <RefreshCw size={15} /> Re-probe
+          </button>
         }
       />
+
+      {/* ---------- YOUR ENGINES: LOOM-managed vLLM, the primary surface ---------- */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold">Your engines</h2>
+            <p className="text-xs text-muted">vLLM instances LOOM starts and supervises on this machine</p>
+          </div>
+          <button className="btn-primary" onClick={() => setWizardFor({ mode: "new" })}>
+            <Plus size={15} /> New engine
+          </button>
+        </div>
+        {q.isLoading ? (
+          <Spinner />
+        ) : engines.length === 0 ? (
+          <Card className="border-dashed border-accent/30 py-8 text-center">
+            <div className="space-y-3">
+              <p className="text-sm text-muted">No engines yet — deploy a model on this machine in three steps.</p>
+              <button className="btn-primary mx-auto" onClick={() => setWizardFor({ mode: "new" })}>
+                <Plus size={15} /> Deploy your first model
+              </button>
+            </div>
+          </Card>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            {engines.map((b) => (
+              <EngineCard
+                key={b.id}
+                e={b as any}
+                busy={procAction.isPending}
+                onPower={(action) => procAction.mutate({ id: b.id, action })}
+                onLogs={() => setLogsFor({ id: b.id, name: b.name })}
+                onEdit={() => setWizardFor({ mode: "edit", backend: b })}
+                onExpert={() => openEdit(b)}
+                onDelete={() => setPendingDel({ id: b.id, name: b.name })}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* ---------- EXTERNAL BACKENDS: anything already running elsewhere ---------- */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-muted">External backends</h2>
+            <p className="text-xs text-muted">ollama, remote providers, or inference you start yourself — LOOM routes but does not supervise</p>
+          </div>
+          <button className="btn-outline" onClick={() => setEditing({ ...EMPTY_BACKEND, deployments: [{ ...EMPTY_DEP }] })}>
+            <Plus size={15} /> Add backend
+          </button>
+        </div>
+      </div>
       {q.isLoading ? (
         <Spinner />
-      ) : (q.data?.backends ?? []).length === 0 ? (
+      ) : external.length === 0 && engines.length === 0 ? (
         <Card>
-          <Empty msg="No backends configured — add one to expose models." />
+          <Empty msg="No backends configured — deploy an engine above or add an external one." />
+        </Card>
+      ) : external.length === 0 ? (
+        <Card>
+          <Empty msg="No external backends." />
         </Card>
       ) : (
         <div className="space-y-4">
-          {(q.data?.backends ?? []).map((b) => (
+          {external.map((b) => (
             <Card key={b.id} className="space-y-3" hover>
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3">
@@ -481,6 +629,18 @@ export default function BackendsPage() {
             </Card>
           ))}
         </div>
+      )}
+
+      {wizardFor && (
+        <EngineWizard
+          open
+          onClose={() => setWizardFor(null)}
+          onSubmit={submitWizard}
+          busy={wizardBusy}
+          initial={wizardFor.mode === "edit" ? wizardInitial(wizardFor.backend) : null}
+          detect={detect.data ?? null}
+          hfProbe={hfProbe}
+        />
       )}
 
       <Modal open={!!editing} title={editing?.id ? "Edit backend" : "Add backend"} onClose={() => { setEditing(null); setTesting(null); }} wide>

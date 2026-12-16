@@ -275,6 +275,7 @@ pub fn router(state: AppState) -> Router {
             get(admin_process_logs),
         )
         .route("/local/api/managed/detect", get(admin_managed_detect))
+        .route("/local/api/hf-model-info", get(admin_hf_model_info))
         .route("/local/api/deployments", get(admin_list_deployments))
         .route("/local/api/requests", get(admin_list_requests))
         .route("/local/api/history", get(admin_history))
@@ -1192,6 +1193,115 @@ async fn admin_managed_detect(State(s): State<AppState>) -> Response {
         d["gpu"] = Value::Null;
     }
     Json(d).into_response()
+}
+
+/// Hugging Face probe for the engine wizard: does the repo exist, is it
+/// gated, and how large are the weights? Powers the VRAM traffic-light
+/// without any hardcoded model catalog — works for any repo id.
+/// Answers are cached for 5 minutes; failures are non-fatal by design.
+async fn admin_hf_model_info(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let model = q.get("model").cloned().unwrap_or_default();
+    let model = model.trim().trim_matches('/').to_string();
+    if model.is_empty()
+        || !model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+    {
+        return Json(json!({"ok": false, "error": "invalid model id"}));
+    }
+    // HF_TOKEN from any managed backend can unlock gated repos for the probe.
+    let cfg = s.cfg.get().await;
+    let token = cfg
+        .backends
+        .iter()
+        .filter_map(|b| b.managed.as_ref())
+        .find_map(|m| m.env.get("HF_TOKEN").cloned())
+        .filter(|t| !t.is_empty() && t != "***");
+
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(Default::default()));
+    if let Some((ts, v)) = cache.lock().await.get(&model) {
+        if ts.elapsed() < std::time::Duration::from_secs(300) {
+            return Json(v.clone());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent("loom-client")
+        .build()
+        .unwrap_or_default();
+    let auth = |r: reqwest::RequestBuilder| match &token {
+        Some(t) => r.bearer_auth(t),
+        None => r,
+    };
+    let out = async {
+        let meta_url = format!("https://huggingface.co/api/models/{model}");
+        let meta = auth(client.get(&meta_url))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = meta.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err("model not found on huggingface.co".to_string());
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Ok(json!({
+                "ok": true, "exists": true, "gated": true,
+                "weights_bytes": Value::Null,
+                "note": "gated or private repo — size unknown without access",
+            }));
+        }
+        if !status.is_success() {
+            return Err(format!("huggingface.co answered {status}"));
+        }
+        let mj: Value = meta.json().await.map_err(|e| e.to_string())?;
+        let gated = matches!(
+            mj.get("gated"),
+            Some(Value::Bool(true)) | Some(Value::String(_))
+        );
+        // Weight bytes: sum safetensors files in the repo tree (lfs or plain).
+        let tree_url =
+            format!("https://huggingface.co/api/models/{model}/tree/main?recursive=true");
+        let mut weights: u64 = 0;
+        if let Ok(resp) = auth(client.get(&tree_url)).send().await {
+            if let Ok(entries) = resp.json::<Vec<Value>>().await {
+                for e in entries {
+                    let path = e.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if path.ends_with(".safetensors") {
+                        let size = e
+                            .get("lfs")
+                            .and_then(|l| l.get("size"))
+                            .and_then(|v| v.as_u64())
+                            .or_else(|| e.get("size").and_then(|v| v.as_u64()))
+                            .unwrap_or(0);
+                        weights += size;
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true, "exists": true, "gated": gated,
+            "weights_bytes": if weights > 0 { json!(weights) } else { Value::Null },
+        }))
+    }
+    .await;
+    let v = match out {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    };
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        cache
+            .lock()
+            .await
+            .insert(model, (std::time::Instant::now(), v.clone()));
+    }
+    Json(v)
 }
 
 async fn admin_update_backend(
